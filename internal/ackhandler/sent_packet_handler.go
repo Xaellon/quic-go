@@ -221,7 +221,7 @@ func (h *sentPacketHandler) qlogRecoveryParametersSet(initial bool) {
 }
 
 func (h *sentPacketHandler) removeFromBytesInFlight(p *packet) {
-	if p.includedInBytesInFlight {
+	if p.IncludedInBytesInFlight {
 		if p.Length > h.bytesInFlight {
 			panic("negative bytes_in_flight")
 		}
@@ -229,7 +229,7 @@ func (h *sentPacketHandler) removeFromBytesInFlight(p *packet) {
 		if p.Outstanding() {
 			h.getPacketNumberSpace(p.EncryptionLevel.PacketNumberSpace()).numOutstanding--
 		}
-		p.includedInBytesInFlight = false
+		p.IncludedInBytesInFlight = false
 	}
 }
 
@@ -339,7 +339,7 @@ func (h *sentPacketHandler) SentPacket(
 	p.LargestAcked = largestAcked
 	p.StreamFrames = streamFrames
 	p.IsPathMTUProbePacket = isPathMTUProbePacket
-	p.isPathProbePacket = isPathProbePacket
+	p.IsPathProbePacket = isPathProbePacket
 	isAckEliciting := p.IsAckEliciting()
 
 	if isPathProbePacket {
@@ -350,7 +350,7 @@ func (h *sentPacketHandler) SentPacket(
 	if isAckEliciting {
 		pnSpace.lastAckElicitingPacketTime = t
 		h.bytesInFlight += size
-		p.includedInBytesInFlight = true
+		p.IncludedInBytesInFlight = true
 		if h.numProbesToSend > 0 {
 			h.numProbesToSend--
 		}
@@ -471,7 +471,7 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 	// * the largest acked is newly acknowledged, AND
 	// * at least one new ack-eliciting packet was acknowledged
 	if len(ackedPackets) > 0 {
-		if p := ackedPackets[len(ackedPackets)-1]; p.PacketNumber == ack.LargestAcked() && !p.isPathProbePacket && hasAckEliciting {
+		if p := ackedPackets[len(ackedPackets)-1]; p.PacketNumber == ack.LargestAcked() && !p.IsPathProbePacket && hasAckEliciting {
 			// don't use the ack delay for Initial and Handshake packets
 			var ackDelay time.Duration
 			if encLevel == protocol.Encryption1RTT {
@@ -504,7 +504,7 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 		if encLevel == protocol.Encryption1RTT && h.ecnTracker != nil && largestAcked > pnSpace.largestAcked {
 			congested := h.ecnTracker.HandleNewlyAcked(ackedPackets, int64(ack.ECT0), int64(ack.ECT1), int64(ack.ECNCE))
 			if congested {
-				h.congestion.OnCongestionEvent(largestAcked)
+				h.congestion.OnECNCongestionEvent(largestAcked)
 			}
 		}
 
@@ -525,14 +525,14 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 
 	var acked1RTTPacket bool
 	for _, p := range ackedPackets {
-		if p.includedInBytesInFlight {
+		if p.IncludedInBytesInFlight {
 			h.congestion.OnPacketAcked(p.PacketNumber, priorInFlight)
 		}
 		if p.EncryptionLevel == protocol.Encryption1RTT {
 			acked1RTTPacket = true
 		}
 		h.removeFromBytesInFlight(p.packet)
-		if !p.isPathProbePacket {
+		if !p.IsPathProbePacket {
 			putPacket(p.packet)
 		}
 	}
@@ -681,7 +681,7 @@ func (h *sentPacketHandler) detectAndRemoveAckedPackets(
 				return nil, false, fmt.Errorf("BUG: ackhandler would have acked wrong packet %d, while evaluating range %d -> %d", pn, ackRange.Smallest, ackRange.Largest)
 			}
 		}
-		if p.isPathProbePacket {
+		if p.IsPathProbePacket {
 			probePacket := h.hist.RemovePathProbe(pn)
 			// the probe packet might already have been declared lost
 			if probePacket != nil {
@@ -948,7 +948,7 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 		var packetLost bool
 		if !p.SendTime.After(lostSendTime) {
 			packetLost = true
-			if !p.isPathProbePacket && p.IsAckEliciting() {
+			if !p.IsPathProbePacket && p.IsAckEliciting() {
 				if h.logger.Debug() {
 					h.logger.Debugf("\tlost packet %d (time threshold)", pn)
 				}
@@ -965,7 +965,7 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 			}
 		} else if usePacketThreshold && distance >= packetThreshold {
 			packetLost = true
-			if !p.isPathProbePacket && p.IsAckEliciting() {
+			if !p.IsPathProbePacket && p.IsAckEliciting() {
 				if h.logger.Debug() {
 					h.logger.Debugf("\tlost packet %d (reordering threshold)", pn)
 				}
@@ -993,7 +993,7 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 				h.lostPackets.Add(pn, p.SendTime, p.Length)
 			}
 			h.hist.DeclareLost(pn)
-			if p.isPathProbePacket {
+			if p.IsPathProbePacket {
 				continue
 			}
 			if p.IsAckEliciting() {
@@ -1283,7 +1283,7 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 			continue
 		}
 		h.hist.DeclareLost(pn)
-		if !p.isPathProbePacket {
+		if !p.IsPathProbePacket {
 			h.removeFromBytesInFlight(p)
 			if p.IsAckEliciting() {
 				h.queueFramesForRetransmission(p)

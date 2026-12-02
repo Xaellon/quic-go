@@ -370,6 +370,7 @@ func TestSendStreamWriteAfterTryWriteAll(t *testing.T) {
 			t.Fatalf("Write should not have returned yet: %v", err)
 		default:
 		}
+		require.ErrorIs(t, str.TryWriteAll([]byte("baz")), ErrWouldBlock)
 
 		frame, _, state := str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
 		require.Equal(t, sendStateReady, state)
@@ -1104,6 +1105,25 @@ func TestSendStreamCancellation(t *testing.T) {
 		str.closeForShutdown(errors.New("goodbyte"))
 		_, err = strWithTimeout.Write([]byte("foobar"))
 		require.ErrorIs(t, err, &StreamError{StreamID: streamID, ErrorCode: 1234, Remote: false})
+	})
+}
+
+func TestSendStreamCancelWriteBeforeCloseForShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mockSender := NewMockStreamSender(gomock.NewController(t))
+		str := newSendStream(context.Background(), 42, mockSender, newTestStreamFlowControllerWithSendWindow(42, protocol.MaxByteCount), false)
+		mockSender.EXPECT().onHasStreamData(protocol.StreamID(42), str)
+		errChan := make(chan error, 1)
+		go func() {
+			_, err := str.Write(make([]byte, protocol.MaxPacketBufferSize+1))
+			errChan <- err
+		}()
+		synctest.Wait()
+
+		mockSender.EXPECT().onHasStreamControlFrame(protocol.StreamID(42), str)
+		str.CancelWrite(1234)
+		str.closeForShutdown(assert.AnError)
+		require.ErrorIs(t, <-errChan, &StreamError{StreamID: 42, ErrorCode: 1234})
 	})
 }
 
