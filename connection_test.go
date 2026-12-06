@@ -335,6 +335,7 @@ func testConnectionClose(t *testing.T, useApplicationClose bool, expectedErr err
 			want = qlog.ConnectionClosed{
 				Initiator:        qlog.InitiatorLocal,
 				ApplicationError: &code,
+				Trigger:          qlog.ConnectionCloseTriggerApplication,
 				Reason:           expectedErr.(*qerr.ApplicationError).ErrorMessage,
 			}
 		} else {
@@ -342,6 +343,7 @@ func testConnectionClose(t *testing.T, useApplicationClose bool, expectedErr err
 			want = qlog.ConnectionClosed{
 				Initiator:       qlog.InitiatorLocal,
 				ConnectionError: &code,
+				Trigger:         qlog.ConnectionCloseTriggerError,
 				Reason:          expectedErr.(*qerr.TransportError).ErrorMessage,
 			}
 		}
@@ -490,7 +492,7 @@ func TestConnectionServerInvalidPackets(t *testing.T) {
 		require.Equal(t,
 			[]qlogwriter.Event{
 				qlog.PacketDropped{
-					Header:                  qlog.PacketHeader{PacketNumber: protocol.InvalidPacketNumber, Version: 1234},
+					Header:                  qlog.PacketHeader{PacketType: qlog.PacketTypeUnknown, PacketNumber: protocol.InvalidPacketNumber, Version: 1234},
 					Raw:                     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
 					DatagramPayloadChecksum: 42,
 					Trigger:                 qlog.PacketDropUnsupportedVersion,
@@ -715,7 +717,7 @@ func TestConnectionUnpacking(t *testing.T) {
 				},
 				Frames:                  []qlog.Frame{},
 				ECN:                     qlog.ECNCE,
-				Raw:                     qlog.RawInfo{Length: int(packet.Size()), PayloadLength: int(hdr.Length)},
+				Raw:                     qlog.RawInfo{Length: int(packet.Size()), PayloadLength: 1},
 				DatagramPayloadChecksum: 42,
 			},
 		},
@@ -743,7 +745,7 @@ func TestConnectionUnpacking(t *testing.T) {
 					PacketNumber:     protocol.PacketNumber(0x1337),
 					Version:          protocol.Version1,
 				},
-				Raw:                     qlog.RawInfo{Length: int(packet.Size()), PayloadLength: int(hdr.Length)},
+				Raw:                     qlog.RawInfo{Length: int(packet.Size()), PayloadLength: 1},
 				DatagramPayloadChecksum: 43,
 				Trigger:                 qlog.PacketDropDuplicate,
 			},
@@ -770,7 +772,7 @@ func TestConnectionUnpacking(t *testing.T) {
 					PacketNumber:     protocol.PacketNumber(0x1337),
 					KeyPhaseBit:      protocol.KeyPhaseZero,
 				},
-				Raw:    qlog.RawInfo{Length: int(packet.Size()), PayloadLength: 0},
+				Raw:    qlog.RawInfo{Length: int(packet.Size()), PayloadLength: 1},
 				Frames: []qlog.Frame{},
 				ECN:    qlog.ECT1,
 			},
@@ -873,13 +875,13 @@ func TestConnectionUnpackCoalescedPacket(t *testing.T) {
 					PacketNumber:     protocol.PacketNumber(1338),
 					Version:          protocol.Version1,
 				},
-				Raw:                     qlog.RawInfo{Length: int(packet2.Size()), PayloadLength: int(hdr2.Length)},
+				Raw:                     qlog.RawInfo{Length: int(packet2.Size()), PayloadLength: 1},
 				DatagramPayloadChecksum: 42,
 				Frames:                  []qlog.Frame{{Frame: &wire.PingFrame{}}},
 				ECN:                     qlog.ECT1,
 			},
 			qlog.PacketDropped{
-				Header:                  qlog.PacketHeader{PacketNumber: protocol.InvalidPacketNumber, DestConnectionID: incorrectSrcConnID},
+				Header:                  qlog.PacketHeader{PacketType: qlog.PacketTypeUnknown, PacketNumber: protocol.InvalidPacketNumber, DestConnectionID: incorrectSrcConnID},
 				Raw:                     qlog.RawInfo{Length: int(packet3.Size()), PayloadLength: qlog.OmitLength},
 				DatagramPayloadChecksum: 42,
 				Trigger:                 qlog.PacketDropUnknownConnectionID,
@@ -1025,6 +1027,18 @@ func TestConnectionMaxUnprocessedPackets(t *testing.T) {
 }
 
 func TestConnectionRemoteClose(t *testing.T) {
+	t.Run("error", func(t *testing.T) {
+		testConnectionRemoteClose(t, qerr.StreamLimitError, qlog.ConnectionCloseTriggerError)
+	})
+	t.Run("no error", func(t *testing.T) {
+		testConnectionRemoteClose(t, qerr.NoError, qlog.ConnectionCloseTriggerUnspecified)
+	})
+	t.Run("application error", func(t *testing.T) {
+		testConnectionRemoteClose(t, qerr.ApplicationErrorErrorCode, qlog.ConnectionCloseTriggerApplication)
+	})
+}
+
+func testConnectionRemoteClose(t *testing.T, code qerr.TransportErrorCode, trigger qlog.ConnectionCloseTrigger) {
 	synctest.Test(t, func(t *testing.T) {
 		mockCtrl := gomock.NewController(t)
 		var eventRecorder events.Recorder
@@ -1039,7 +1053,7 @@ func TestConnectionRemoteClose(t *testing.T) {
 		)
 		tc.conn.rttStats.SetMaxAckDelay(25 * time.Millisecond)
 		ccf, err := (&wire.ConnectionCloseFrame{
-			ErrorCode:    uint64(qerr.StreamLimitError),
+			ErrorCode:    uint64(code),
 			ReasonPhrase: "foobar",
 		}).Append(nil, protocol.Version1)
 		require.NoError(t, err)
@@ -1055,7 +1069,7 @@ func TestConnectionRemoteClose(t *testing.T) {
 
 		synctest.Wait()
 
-		expectedErr := &qerr.TransportError{ErrorCode: qerr.StreamLimitError, ErrorMessage: "foobar", Remote: true}
+		expectedErr := &qerr.TransportError{ErrorCode: code, ErrorMessage: "foobar", Remote: true}
 		select {
 		case err := <-errChan:
 			require.ErrorIs(t, err, expectedErr)
@@ -1063,12 +1077,12 @@ func TestConnectionRemoteClose(t *testing.T) {
 			t.Fatal("timeout")
 		}
 
-		code := expectedErr.ErrorCode
 		require.Equal(t,
 			[]qlogwriter.Event{
 				qlog.ConnectionClosed{
 					Initiator:       qlog.InitiatorRemote,
 					ConnectionError: &code,
+					Trigger:         trigger,
 					Reason:          expectedErr.ErrorMessage,
 				},
 			},
@@ -1843,7 +1857,7 @@ func TestConnectionPacketBuffering(t *testing.T) {
 						PacketNumber:     3,
 						Version:          protocol.Version1,
 					},
-					Raw:                     qlog.RawInfo{Length: int(packet3.Size()), PayloadLength: 8},
+					Raw:                     qlog.RawInfo{Length: int(packet3.Size()), PayloadLength: 9},
 					DatagramPayloadChecksum: datagramPayloadChecksum3,
 					Frames:                  []qlog.Frame{{Frame: &qlog.CryptoFrame{Length: 6}}},
 				},
@@ -1855,7 +1869,7 @@ func TestConnectionPacketBuffering(t *testing.T) {
 						PacketNumber:     1,
 						Version:          protocol.Version1,
 					},
-					Raw:                     qlog.RawInfo{Length: int(packet1.Size()), PayloadLength: 8},
+					Raw:                     qlog.RawInfo{Length: int(packet1.Size()), PayloadLength: 1},
 					DatagramPayloadChecksum: datagramPayloadChecksum1,
 					Frames:                  []qlog.Frame{},
 				},
@@ -1867,7 +1881,7 @@ func TestConnectionPacketBuffering(t *testing.T) {
 						PacketNumber:     2,
 						Version:          protocol.Version1,
 					},
-					Raw:                     qlog.RawInfo{Length: int(packet1.Size()), PayloadLength: 8},
+					Raw:                     qlog.RawInfo{Length: int(packet1.Size()), PayloadLength: 1},
 					DatagramPayloadChecksum: datagramPayloadChecksum2,
 					Frames:                  []qlog.Frame{},
 				},
@@ -3020,12 +3034,16 @@ func TestConnectionVersionNegotiationNoMatch(t *testing.T) {
 						},
 						SupportedVersions: vnpVersions,
 					},
+					qlog.VersionInformation{
+						ClientVersions: []qlog.Version{protocol.Version1},
+						ServerVersions: vnpVersions,
+					},
 					qlog.ConnectionClosed{
 						Initiator: qlog.InitiatorLocal,
 						Trigger:   qlog.ConnectionCloseTriggerVersionMismatch,
 					},
 				},
-				eventRecorder.Events(qlog.VersionNegotiationReceived{}, qlog.ConnectionClosed{}),
+				eventRecorder.Events(qlog.VersionNegotiationReceived{}, qlog.VersionInformation{}, qlog.ConnectionClosed{}),
 			)
 		default:
 			t.Fatal("should have received a Version Negotiation packet")
@@ -3191,15 +3209,8 @@ func TestConnectionRetryAfterReceivedPacket(t *testing.T) {
 	require.True(t, wasProcessed)
 
 	require.Len(t, eventRecorder.Events(qlog.PacketReceived{}), 1)
-	require.Equal(t,
-		[]qlogwriter.Event{
-			qlog.VersionInformation{
-				ChosenVersion:  protocol.Version1,
-				ClientVersions: tc.conn.config.Versions,
-			},
-		},
-		eventRecorder.Events(qlog.VersionInformation{}),
-	)
+	// the client logs version_information when sending its first Initial
+	require.Empty(t, eventRecorder.Events(qlog.VersionInformation{}))
 	eventRecorder.Clear()
 
 	// receive a retry
@@ -3332,7 +3343,7 @@ func testConnectionConnectionIDChanges(t *testing.T, sendRetry bool) {
 						PacketNumber:     1,
 						Version:          protocol.Version1,
 					},
-					Raw:                     qlog.RawInfo{Length: int(packet1.Size()), PayloadLength: int(hdr1.Length)},
+					Raw:                     qlog.RawInfo{Length: int(packet1.Size())},
 					DatagramPayloadChecksum: qlog.CalculateDatagramPayloadChecksum(packet1.data),
 					Frames:                  []qlog.Frame{},
 				},
@@ -3436,6 +3447,7 @@ func TestConnectionEarlyClose(t *testing.T) {
 					qlog.ConnectionClosed{
 						Initiator:       qlog.InitiatorLocal,
 						ConnectionError: &code,
+						Trigger:         qlog.ConnectionCloseTriggerError,
 						Reason:          "early error",
 					},
 				},

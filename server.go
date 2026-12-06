@@ -459,9 +459,9 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 		if s.disableVersionNegotiation {
 			if s.qlogger != nil {
 				s.qlogger.RecordEvent(qlog.PacketDropped{
-					Header:  qlog.PacketHeader{PacketNumber: protocol.InvalidPacketNumber, Version: v},
+					Header:  qlog.PacketHeader{PacketType: qlog.PacketTypeUnknown, PacketNumber: protocol.InvalidPacketNumber, Version: v},
 					Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
-					Trigger: qlog.PacketDropUnexpectedVersion,
+					Trigger: qlog.PacketDropUnsupportedVersion,
 				})
 			}
 			return false
@@ -471,9 +471,9 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 			s.logger.Debugf("Dropping a packet with an unsupported version number %d that is too small (%d bytes)", v, p.Size())
 			if s.qlogger != nil {
 				s.qlogger.RecordEvent(qlog.PacketDropped{
-					Header:  qlog.PacketHeader{PacketNumber: protocol.InvalidPacketNumber, Version: v},
+					Header:  qlog.PacketHeader{PacketType: qlog.PacketTypeUnknown, PacketNumber: protocol.InvalidPacketNumber, Version: v},
 					Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
-					Trigger: qlog.PacketDropUnexpectedPacket,
+					Trigger: qlog.PacketDropUnsupportedVersion,
 				})
 			}
 			return false
@@ -1080,7 +1080,7 @@ func (s *baseServer) sendError(remoteAddr net.Addr, hdr *wire.Header, sealer han
 			},
 			Raw: qlog.RawInfo{
 				Length:        len(b.Data),
-				PayloadLength: int(replyHdr.Length),
+				PayloadLength: int(ccf.Length(hdr.Version)),
 			},
 			Frames: []qlog.Frame{{Frame: ccf}},
 		})
@@ -1122,14 +1122,15 @@ func (s *baseServer) maybeSendVersionNegotiationPacket(p receivedPacket) {
 
 	s.logger.Debugf("Client offered version %s, sending Version Negotiation", v)
 
-	data := wire.ComposeVersionNegotiation(dest, src, s.config.Versions)
+	versions := protocol.GetGreasedVersions(s.config.Versions)
+	data := wire.ComposeVersionNegotiation(dest, src, versions)
 	if s.qlogger != nil {
 		s.qlogger.RecordEvent(qlog.VersionNegotiationSent{
 			Header: qlog.PacketHeaderVersionNegotiation{
 				SrcConnectionID:  src,
 				DestConnectionID: dest,
 			},
-			SupportedVersions: s.config.Versions,
+			SupportedVersions: versions,
 		})
 	}
 	if _, err := s.conn.WritePacket(data, p.remoteAddr, p.info.OOB(), 0, protocol.ECNUnsupported); err != nil {

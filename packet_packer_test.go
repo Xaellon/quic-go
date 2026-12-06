@@ -940,6 +940,7 @@ func TestPackLongHeaderPadToAtLeast4Bytes(t *testing.T) {
 	require.NotNil(t, packet)
 	require.Len(t, packet.longHdrPackets, 1)
 	require.Nil(t, packet.shortHdrPacket)
+	require.Equal(t, protocol.ByteCount(3), packet.longHdrPackets[0].payloadLen) // 2 PADDING frames and a PING frame
 
 	hdr, _, _, err := wire.ParsePacket(packet.buffer.Data)
 	require.NoError(t, err)
@@ -981,7 +982,7 @@ func TestPackShortHeaderPadToAtLeast4Bytes(t *testing.T) {
 	expectAppendFrames(tp.framer, nil, []ackhandler.StreamFrame{{Frame: f}})
 
 	buffer := udp.GetPacketBuffer()
-	_, err := tp.packer.AppendPacket(buffer, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
+	p, err := tp.packer.AppendPacket(buffer, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
 	require.NoError(t, err)
 	// cut off the tag that the mock sealer added
 	buffer.Data = buffer.Data[:buffer.Len()-protocol.ByteCount(sealer.Overhead())]
@@ -992,6 +993,7 @@ func TestPackShortHeaderPadToAtLeast4Bytes(t *testing.T) {
 	payload := data[l:]
 	require.Equal(t, protocol.PacketNumberLen1, pnLen)
 	require.Len(t, payload, 4-1 /* packet number length */)
+	require.Equal(t, protocol.ByteCount(len(payload)), p.PayloadLength)
 	// the first byte of the payload should be a PADDING frame...
 	require.Equal(t, byte(0), payload[0])
 

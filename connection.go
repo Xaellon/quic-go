@@ -548,6 +548,7 @@ func (c *Conn) preSetup(r *pathReceiver) {
 		c.ctx,
 		c,
 		c.queueControlFrame,
+		c.queueMaxStreams,
 		c.newFlowController,
 		uint64(c.config.MaxIncomingStreams),
 		uint64(c.config.MaxIncomingUniStreams),
@@ -1091,7 +1092,7 @@ func (c *Conn) handleOnePacket(
 			if destConnID != lastConnID {
 				if c.qlogger != nil {
 					c.qlogger.RecordEvent(qlog.PacketDropped{
-						Header:                  qlog.PacketHeader{PacketNumber: protocol.InvalidPacketNumber, DestConnectionID: destConnID},
+						Header:                  qlog.PacketHeader{PacketType: qlog.PacketTypeUnknown, PacketNumber: protocol.InvalidPacketNumber, DestConnectionID: destConnID},
 						Raw:                     qlog.RawInfo{Length: len(data), PayloadLength: qlog.OmitLength},
 						DatagramPayloadChecksum: datagramPayloadChecksum,
 						Trigger:                 qlog.PacketDropUnknownConnectionID,
@@ -1108,7 +1109,7 @@ func (c *Conn) handleOnePacket(
 				if c.qlogger != nil {
 					if err == wire.ErrUnsupportedVersion {
 						c.qlogger.RecordEvent(qlog.PacketDropped{
-							Header:                  qlog.PacketHeader{PacketNumber: protocol.InvalidPacketNumber, Version: hdr.Version},
+							Header:                  qlog.PacketHeader{PacketType: qlog.PacketTypeUnknown, PacketNumber: protocol.InvalidPacketNumber, Version: hdr.Version},
 							Raw:                     qlog.RawInfo{Length: len(data), PayloadLength: qlog.OmitLength},
 							DatagramPayloadChecksum: datagramPayloadChecksum,
 							Trigger:                 qlog.PacketDropUnsupportedVersion,
@@ -1282,7 +1283,7 @@ func (c *Conn) handleShortHeaderPacket(
 				},
 				Raw: qlog.RawInfo{
 					Length:        int(p.Size()),
-					PayloadLength: int(p.Size() - wire.ShortHeaderLen(destConnID, pnLen)),
+					PayloadLength: len(data),
 				},
 				DatagramPayloadChecksum: datagramPayloadChecksum,
 				Frames:                  frames,
@@ -1460,7 +1461,7 @@ func (c *Conn) handleLongHeaderPacket(
 					PacketNumber:     pn,
 					Version:          packet.hdr.Version,
 				},
-				Raw:                     qlog.RawInfo{Length: int(p.Size()), PayloadLength: int(packet.hdr.Length)},
+				Raw:                     qlog.RawInfo{Length: int(p.Size()), PayloadLength: len(packet.data)},
 				DatagramPayloadChecksum: datagramPayloadChecksum,
 				Trigger:                 qlog.PacketDropDuplicate,
 			})
@@ -1717,6 +1718,13 @@ func (c *Conn) handleVersionNegotiationPacket(p receivedPacket) error {
 		})
 	}
 	newVersion, ok := protocol.ChooseSupportedVersion(c.config.Versions, supportedVersions)
+	if c.qlogger != nil {
+		c.qlogger.RecordEvent(qlog.VersionInformation{
+			ChosenVersion:  newVersion,
+			ClientVersions: c.config.Versions,
+			ServerVersions: supportedVersions,
+		})
+	}
 	if !ok {
 		c.destroyImpl(&VersionNegotiationError{
 			Ours:   c.config.Versions,
@@ -1724,13 +1732,6 @@ func (c *Conn) handleVersionNegotiationPacket(p receivedPacket) error {
 		})
 		c.logger.Infof("No compatible QUIC version found.")
 		return nil
-	}
-	if c.qlogger != nil {
-		c.qlogger.RecordEvent(qlog.VersionInformation{
-			ChosenVersion:  newVersion,
-			ClientVersions: c.config.Versions,
-			ServerVersions: supportedVersions,
-		})
 	}
 
 	c.logger.Infof("Switching to QUIC version %s.", newVersion)
@@ -1750,18 +1751,10 @@ func (c *Conn) handleUnpackedLongHeaderPacket(
 ) error {
 	if !c.receivedFirstPacket {
 		c.receivedFirstPacket = true
-		if !c.versionNegotiated && c.qlogger != nil {
-			var clientVersions, serverVersions []Version
-			switch c.perspective {
-			case protocol.PerspectiveClient:
-				clientVersions = c.config.Versions
-			case protocol.PerspectiveServer:
-				serverVersions = c.config.Versions
-			}
+		if c.perspective == protocol.PerspectiveServer && c.qlogger != nil {
 			c.qlogger.RecordEvent(qlog.VersionInformation{
 				ChosenVersion:  c.version,
-				ClientVersions: clientVersions,
-				ServerVersions: serverVersions,
+				ServerVersions: c.config.Versions,
 			})
 		}
 		// The server can change the source connection ID with the first Handshake packet.
@@ -1828,7 +1821,7 @@ func (c *Conn) handleUnpackedLongHeaderPacket(
 				},
 				Raw: qlog.RawInfo{
 					Length:        int(packetSize),
-					PayloadLength: int(packet.hdr.Length),
+					PayloadLength: len(packet.data),
 				},
 				DatagramPayloadChecksum: datagramPayloadChecksum,
 				Frames:                  frames,
@@ -2366,10 +2359,20 @@ func (c *Conn) handleCloseError(closeErr *closeError) {
 	case isVersionNegotiation, isSwitchVersion:
 		trigger = qlog.ConnectionCloseTriggerVersionMismatch
 	case isApplicationError:
+		trigger = qlog.ConnectionCloseTriggerApplication
 		isRemoteClose = applicationErr.Remote
 		reason = applicationErr.ErrorMessage
 		applicationErrorCode = &applicationErr.ErrorCode
 	case isTransportError:
+		//nolint:exhaustive // all other error codes are errors
+		switch transportErr.ErrorCode {
+		case qerr.NoError:
+			trigger = qlog.ConnectionCloseTriggerUnspecified
+		case qerr.ApplicationErrorErrorCode: // replaces an application close during the handshake
+			trigger = qlog.ConnectionCloseTriggerApplication
+		default:
+			trigger = qlog.ConnectionCloseTriggerError
+		}
 		isRemoteClose = transportErr.Remote
 		reason = transportErr.ErrorMessage
 		transportErrorCode = &transportErr.ErrorCode
@@ -2381,6 +2384,7 @@ func (c *Conn) handleCloseError(closeErr *closeError) {
 			ErrorMessage: e.Error(),
 		}
 		e = te
+		trigger = qlog.ConnectionCloseTriggerError
 		reason = te.ErrorMessage
 		code := te.ErrorCode
 		transportErrorCode = &code
@@ -2660,6 +2664,13 @@ func (c *Conn) sendPackets(now monotime.Time) error {
 			return err
 		}
 		if !c.sentFirstPacket && c.perspective == protocol.PerspectiveClient && c.qlogger != nil {
+			// after Version Negotiation, this was logged when processing the VN packet
+			if !c.versionNegotiated {
+				c.qlogger.RecordEvent(qlog.VersionInformation{
+					ChosenVersion:  c.version,
+					ClientVersions: c.config.Versions,
+				})
+			}
 			c.qlogger.RecordEvent(qlog.ConnectionStateUpdated{State: qlog.ConnectionStateAttempted})
 		}
 		c.sentFirstPacket = true
@@ -3132,6 +3143,11 @@ func (c *Conn) tryQueueingUndecryptablePacket(p receivedPacket, pt qlog.PacketTy
 
 func (c *Conn) queueControlFrame(f wire.Frame) {
 	c.framer.QueueControlFrame(f)
+	c.scheduleSending()
+}
+
+func (c *Conn) queueMaxStreams(t protocol.StreamType, num protocol.StreamNum) {
+	c.framer.QueueMaxStreams(t, num)
 	c.scheduleSending()
 }
 

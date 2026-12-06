@@ -99,7 +99,7 @@ func (c *Conn) logLongHeaderPacket(p *longHeaderPacket, ecn protocol.ECN, datagr
 			},
 			Raw: qlog.RawInfo{
 				Length:        int(p.length),
-				PayloadLength: int(p.header.Length),
+				PayloadLength: int(p.payloadLen),
 			},
 			DatagramPayloadChecksum: datagramPayloadChecksum,
 			Frames:                  frames,
@@ -156,7 +156,7 @@ func (c *Conn) logShortHeaderPacketWithDatagramPayloadChecksum(p shortHeaderPack
 			},
 			Raw: qlog.RawInfo{
 				Length:        int(size),
-				PayloadLength: int(size - wire.ShortHeaderLen(p.DestConnID, p.PacketNumberLen)),
+				PayloadLength: int(p.PayloadLength),
 			},
 			DatagramPayloadChecksum: datagramPayloadChecksum,
 			Frames:                  fs,
