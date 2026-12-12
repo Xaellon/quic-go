@@ -109,7 +109,7 @@ func (h *bbrPacketHandler) SetMaxDatagramSize(size protocol.ByteCount) {
 	h.maxDatagramSize = max(h.maxDatagramSize, size)
 }
 
-func (h *bbrPacketHandler) MigratedPath(now monotime.Time, size protocol.ByteCount) {
-	h.sentPacketHandler.MigratedPath(now, size)
+func (h *bbrPacketHandler) MigratedPath(now monotime.Time, size protocol.ByteCount, enableECN bool) {
+	h.sentPacketHandler.MigratedPath(now, size, enableECN)
 	h.maxDatagramSize = size
 }

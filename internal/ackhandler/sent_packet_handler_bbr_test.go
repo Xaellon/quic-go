@@ -127,12 +127,21 @@ func TestBBRHandlerDiscardRetryAndMigration(t *testing.T) {
 	if h.congestion == before || h.bytesInFlight != 0 {
 		t.Fatal("Retry retained BBR state")
 	}
-	h.MigratedPath(now, 1200)
-	if _, ok := h.congestion.(bbrController); !ok {
-		t.Fatal("migration did not rebuild the BBR controller")
-	}
-	if h.maxPacingRate != 1_000_000 || h.congestion.GetCongestionWindow() != 32*1200 || h.enableECN {
-		t.Fatal("migration lost BBR configuration")
+	for _, path := range []struct {
+		size      protocol.ByteCount
+		enableECN bool
+	}{{1200, false}, {1280, true}} {
+		before := h.congestion
+		h.MigratedPath(now, path.size, path.enableECN)
+		if _, ok := h.congestion.(bbrController); !ok || h.congestion == before {
+			t.Fatal("migration did not rebuild the BBR controller")
+		}
+		if h.maxPacingRate != 1_000_000 || h.maxDatagramSize != path.size || h.congestion.GetCongestionWindow() != 32*path.size {
+			t.Fatal("migration lost BBR configuration")
+		}
+		if h.enableECN || h.ecnTracker != nil || h.ECNMode(true) != protocol.ECNUnsupported {
+			t.Fatalf("migration enabled ECN for BBR (socket ECN support: %t)", path.enableECN)
+		}
 	}
 }
 
