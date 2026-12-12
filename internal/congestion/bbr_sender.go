@@ -172,7 +172,8 @@ func (b *bbrSender) CanSend(bytesInFlight protocol.ByteCount) bool {
 
 func (b *bbrSender) MaybeExitSlowStart() {}
 
-func (b *bbrSender) OnPacketAcked(packetNumber protocol.PacketNumber, _ protocol.ByteCount) {
+func (b *bbrSender) OnPacketAcked(packetNumber protocol.PacketNumber, _, _ protocol.ByteCount) {
+	// The sampler accounts for the recorded packet sizes in OnAcksEnd.
 	b.packetsAcked = append(b.packetsAcked, packetNumber)
 }
 
@@ -257,9 +258,11 @@ func (b *bbrSender) updateConnectionStats() {
 }
 
 func (b *bbrSender) OnCongestionEvent(packetNumber protocol.PacketNumber) {
-	// BBR connections disable ECN, so this callback reports a packet loss.
 	b.packetsLost = append(b.packetsLost, packetNumber)
 }
+
+// This BBR implementation disables ECN. A CE mark doesn't identify a lost packet.
+func (b *bbrSender) OnECNCongestionEvent(protocol.PacketNumber) {}
 
 func (b *bbrSender) OnSpuriousLoss(protocol.PacketNumber) {}
 
