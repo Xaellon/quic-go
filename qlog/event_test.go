@@ -120,21 +120,21 @@ func TestVersionInformation(t *testing.T) {
 	name, ev := testEventEncoding(t, &VersionInformation{ChosenVersion: 0x1337})
 
 	require.Equal(t, "quic:version_information", name)
-	require.JSONEq(t, `{"chosen_version": "1337"}`, ev)
+	require.JSONEq(t, `{"chosen_version": {"value": "00001337"}}`, ev)
 }
 
 func TestVersionInformationWithNegotiation(t *testing.T) {
 	name, ev := testEventEncoding(t, &VersionInformation{
 		ChosenVersion:  0x1337,
-		ClientVersions: []Version{1, 2, 3},
-		ServerVersions: []Version{4, 5, 6},
+		ClientVersions: []Version{protocol.Version1, protocol.Version2},
+		ServerVersions: []Version{0x1a2a3a4a, 6},
 	})
 
 	require.Equal(t, "quic:version_information", name)
 	require.JSONEq(t, `{
-		"chosen_version": "1337",
-		"client_versions": ["1", "2", "3"],
-		"server_versions": ["4", "5", "6"]
+		"chosen_version": {"value": "00001337"},
+		"client_versions": [{"value": "00000001", "name": "v1"}, {"value": "6b3343cf", "name": "v2"}],
+		"server_versions": [{"value": "1a2a3a4a", "name": "reserved"}, {"value": "00000006"}]
 	}`, ev)
 }
 
@@ -143,7 +143,10 @@ func TestVersionInformationNoChosenVersion(t *testing.T) {
 		ClientVersions: []Version{1},
 		ServerVersions: []Version{4, 5},
 	})
-	require.JSONEq(t, `{"client_versions": ["1"], "server_versions": ["4", "5"]}`, ev)
+	require.JSONEq(t, `{
+		"client_versions": [{"value": "00000001", "name": "v1"}],
+		"server_versions": [{"value": "00000004"}, {"value": "00000005"}]
+	}`, ev)
 }
 
 func TestStreamPriorityUpdated(t *testing.T) {
@@ -237,6 +240,7 @@ func TestTransportErrors(t *testing.T) {
 		{qerr.KeyUpdateError, "key_update_error"},
 		{qerr.AEADLimitReached, "aead_limit_reached"},
 		{qerr.NoViablePathError, "no_viable_path"},
+		{qerr.VersionNegotiationErrorErrorCode, "version_negotiation_error"},
 	}
 
 	for _, tt := range tests {
@@ -487,14 +491,14 @@ func TestPacketSent(t *testing.T) {
 		"header": {
 			"packet_type": "handshake",
 			"packet_number": 1337,
-			"version": "1",
+			"version": {"value": "00000001", "name": "v1"},
 			"scid": "04030201",
 			"dcid": "0102030405060708"
 		},
 		"raw": {"length": 987, "payload_length": 1337},
 		"frames": [
 			{"frame_type": "max_stream_data", "stream_id": 42, "maximum": 987},
-			{"frame_type": "stream", "stream_id": 123, "offset": 1234, "length": 6, "fin": true}
+			{"frame_type": "stream", "stream_id": 123, "offset": 1234, "fin": true, "raw": {"payload_length": 6}}
 		],
 		"ecn": "CE"
 	}`, ev)
@@ -567,7 +571,7 @@ func TestPacketReceived(t *testing.T) {
 		"header": {
 			"packet_type": "initial",
 			"packet_number": 1337,
-			"version": "1",
+			"version": {"value": "00000001", "name": "v1"},
 			"scid": "04030201",
 			"dcid": "0102030405060708",
 			"token": {"raw": {"data": "deadbeef"}}
@@ -575,7 +579,7 @@ func TestPacketReceived(t *testing.T) {
 		"raw": {"length": 789, "payload_length": 1234},
 		"frames": [
 			{"frame_type": "max_stream_data", "stream_id": 42, "maximum": 987},
-			{"frame_type": "stream", "stream_id": 123, "offset": 1234, "length": 6, "fin": true}
+			{"frame_type": "stream", "stream_id": 123, "offset": 1234, "fin": true, "raw": {"payload_length": 6}}
 		],
 		"ecn": "ECT(0)",
 		"datagram_payload_checksum": 42
@@ -625,7 +629,7 @@ func testPacketReceived1RTT(t *testing.T, datagramPayloadChecksum DatagramPayloa
 		"raw": {"length": 789, "payload_length": 1234},
 		"frames": [
 			{"frame_type": "max_stream_data", "stream_id": 42, "maximum": 987},
-			{"frame_type": "stream", "stream_id": 123, "offset": 1234, "length": 6, "fin": true}
+			{"frame_type": "stream", "stream_id": 123, "offset": 1234, "fin": true, "raw": {"payload_length": 6}}
 		],
 		"ecn": "ECT(1)"
 	}`, checksum), ev)
@@ -647,7 +651,7 @@ func TestPacketReceivedRetry(t *testing.T) {
 	require.JSONEq(t, `{
 		"header": {
 			"packet_type": "retry",
-			"version": "1",
+			"version": {"value": "00000001", "name": "v1"},
 			"scid": "04030201",
 			"dcid": "0102030405060708",
 			"token": {"raw": {"data": "deadbeef"}}
@@ -672,7 +676,7 @@ func TestVersionNegotiationReceived(t *testing.T) {
 			"scid": "04030201",
 			"dcid": "0102030405060708"
 		},
-		"supported_versions": ["deadbeef", "decafbad"]
+		"supported_versions": [{"value": "deadbeef"}, {"value": "decafbad"}]
 	}`, ev)
 }
 
