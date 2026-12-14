@@ -444,8 +444,8 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 	}
 
 	if !onlyAck && len(initialPayload.frames)+len(handshakePayload.frames)+len(zeroRTTPayload.frames)+len(zeroRTTPayload.streamFrames)+len(oneRTTPayload.frames)+len(oneRTTPayload.streamFrames) == 0 {
-		initialEmpty := initialSealer == nil || (!p.cryptoStreamManager.HasData(protocol.EncryptionInitial) && !p.retransmissionQueue.HasData(protocol.EncryptionInitial))
-		handshakeEmpty := handshakeSealer == nil || (!p.cryptoStreamManager.HasData(protocol.EncryptionHandshake) && !p.retransmissionQueue.HasData(protocol.EncryptionHandshake))
+		initialEmpty := initialSealer == nil || !p.cryptoStreamManager.HasData(protocol.EncryptionInitial)
+		handshakeEmpty := handshakeSealer == nil || !p.cryptoStreamManager.HasData(protocol.EncryptionHandshake)
 		if initialEmpty && handshakeEmpty {
 			p.onApplicationLimited()
 		}
@@ -1077,7 +1077,7 @@ func (emptyHandler) OnLost(wire.Frame)  {}
 
 func (p *packetPacker) onApplicationLimited() {
 	h, ok := p.pnManager.(interface{ OnApplicationLimited() })
-	if !ok || p.framer.HasData() || p.retransmissionQueue.HasData(protocol.Encryption1RTT) {
+	if !ok || p.framer.HasData() || p.cryptoStreamManager.HasData(protocol.Encryption1RTT) {
 		return
 	}
 	if p.datagramQueue != nil && p.datagramQueue.Peek() != nil {
