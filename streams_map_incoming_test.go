@@ -18,10 +18,9 @@ import (
 type mockStream struct {
 	id protocol.StreamID
 
-	closed                bool
-	closeErr              error
-	sendWindow            protocol.ByteCount
-	supportsResetStreamAt bool
+	closed     bool
+	closeErr   error
+	sendWindow protocol.ByteCount
 }
 
 func (s *mockStream) closeForShutdown(err error) {
@@ -31,10 +30,6 @@ func (s *mockStream) closeForShutdown(err error) {
 
 func (s *mockStream) updateSendWindow(limit protocol.ByteCount) {
 	s.sendWindow = limit
-}
-
-func (s *mockStream) enableResetStreamAt() {
-	s.supportsResetStreamAt = true
 }
 
 func TestStreamsMapIncomingGettingStreams(t *testing.T) {
@@ -155,6 +150,35 @@ func TestStreamsMapIncomingAcceptingStreams(t *testing.T) {
 		default:
 			t.Fatal("timeout")
 		}
+	})
+}
+
+// Regression test for https://github.com/quic-go/quic-go/pull/6457.
+// The race is only hit occasionally. Run with -race -count=1000 to reproduce it.
+func TestStreamsMapIncomingConcurrentAcceptStream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newIncomingStreamsMap(
+			protocol.StreamTypeUni,
+			func(id protocol.StreamID) *mockStream { return &mockStream{id: id} },
+			5,
+			false,
+			func(protocol.StreamType, protocol.StreamNum) {},
+			protocol.PerspectiveClient,
+		)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		errChan := make(chan error, 2)
+		for range 2 {
+			go func() {
+				_, err := m.AcceptStream(ctx)
+				errChan <- err
+			}()
+		}
+		// opens two streams
+		_, err := m.GetOrOpenStream(protocol.FirstIncomingUniStreamClient + 4)
+		require.NoError(t, err)
+		synctest.Wait()
+		require.Len(t, errChan, 2)
 	})
 }
 

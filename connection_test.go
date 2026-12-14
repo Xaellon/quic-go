@@ -44,7 +44,7 @@ func connectionOptCryptoSetup(cs *mocks.MockCryptoSetup) testConnectionOpt {
 func connectionOptConnFlowController(cfc *connectionFlowController) testConnectionOpt {
 	return func(conn *Conn) {
 		conn.connFlowController = cfc
-		conn.framer = newFramer(cfc)
+		conn.framer = newFramer(cfc, conn.connIDManager, conn.connIDGenerator)
 	}
 }
 
@@ -255,7 +255,7 @@ func TestConnectionHandleConnectionFlowControlFrames(t *testing.T) {
 	connID := protocol.ConnectionID{}
 	str := NewMockStreamFrameGetter(mockCtrl)
 	str.EXPECT().priority().Return(defaultUrgency, true, uint32(0)).AnyTimes()
-	str.EXPECT().popStreamFrame(gomock.Any(), gomock.Any()).Return(ackhandler.StreamFrame{}, nil, sendStateConnBlocked)
+	str.EXPECT().popStreamFrame(gomock.Any(), gomock.Any()).Return(ackhandler.StreamFrame{}, ackhandler.Frame{}, sendStateConnBlocked)
 	tc.conn.framer.AddActiveStream(4, str)
 	tc.conn.framer.AppendStreamFrames(nil, nil, 1000, protocol.Version1)
 	// MAX_DATA frame
@@ -266,6 +266,20 @@ func TestConnectionHandleConnectionFlowControlFrames(t *testing.T) {
 	// DATA_BLOCKED frame
 	_, err = tc.conn.handleFrame(&wire.DataBlockedFrame{MaximumData: 1337}, protocol.Encryption1RTT, connID, now)
 	require.NoError(t, err)
+}
+
+func TestConnectionRetireConnectionID(t *testing.T) {
+	tc := newClientTestConnection(t, nil, nil, false)
+	tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any())
+	_, err := tc.conn.handleFrame(&wire.NewConnectionIDFrame{
+		SequenceNumber: 1,
+		RetirePriorTo:  1,
+		ConnectionID:   protocol.ParseConnectionID([]byte{1, 2, 3, 4}),
+	}, protocol.Encryption1RTT, tc.destConnID, monotime.Now())
+	require.NoError(t, err)
+	frames, _ := tc.conn.framer.AppendControlFrames(nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
+	require.Len(t, frames, 1)
+	require.Equal(t, &wire.RetireConnectionIDFrame{SequenceNumber: 0}, frames[0].Frame)
 }
 
 func TestConnectionServerInvalidFrames(t *testing.T) {
@@ -1491,13 +1505,12 @@ func TestConnectionHandshakeServer(t *testing.T) {
 		t.Fatal("timeout")
 	}
 
-	var foundSessionTicket, foundHandshakeDone, foundNewToken bool
+	f, _ := tc.conn.cryptoStreamManager.PopCryptoFrame(protocol.Encryption1RTT, protocol.MaxByteCount, protocol.Version1)
+	assert.Equal(t, &wire.CryptoFrame{Data: []byte("session ticket")}, f.Frame)
+	var foundHandshakeDone, foundNewToken bool
 	frames, _ := tc.conn.framer.AppendControlFrames(nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
 	for _, frame := range frames {
 		switch f := frame.Frame.(type) {
-		case *wire.CryptoFrame:
-			assert.Equal(t, []byte("session ticket"), f.Data)
-			foundSessionTicket = true
 		case *wire.HandshakeDoneFrame:
 			foundHandshakeDone = true
 		case *wire.NewTokenFrame:
@@ -1505,7 +1518,6 @@ func TestConnectionHandshakeServer(t *testing.T) {
 			foundNewToken = true
 		}
 	}
-	assert.True(t, foundSessionTicket)
 	assert.True(t, foundHandshakeDone)
 	assert.True(t, foundNewToken)
 
@@ -3760,9 +3772,6 @@ func TestConnectionPathChallengeTrackingLimit(t *testing.T) {
 	defer tr.Close()
 	path, err := tc.conn.AddPath(tr)
 	require.NoError(t, err)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	require.ErrorIs(t, path.Probe(ctx), context.Canceled)
 
 	// no PATH_RESPONSE is packed if the maximum number of packets is already tracked
 	sph.EXPECT().SendMode(gomock.Any()).Return(ackhandler.SendNone)
@@ -3836,9 +3845,18 @@ func testConnectionMigration(t *testing.T, enabled bool) {
 		t.Fatal("timeout")
 	}
 
+	// closing the path retires its connection ID
+	retired := make(chan struct{})
+	tc.connRunner.EXPECT().RemoveResetToken(gomock.Any()).Do(func(protocol.StatelessResetToken) { close(retired) })
+	require.NoError(t, path.Close())
+	select {
+	case <-retired:
+	case <-time.After(time.Second):
+		t.Fatal("timeout")
+	}
+
 	// teardown
 	tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
-	tc.connRunner.EXPECT().RemoveResetToken(gomock.Any()).MaxTimes(1)
 	tc.conn.destroy(nil)
 	select {
 	case <-errChan:

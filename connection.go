@@ -168,7 +168,6 @@ type Conn struct {
 	cryptoStreamManager   *cryptoStreamManager
 	sentPacketHandler     ackhandler.SentPacketHandler
 	receivedPacketHandler ackhandler.ReceivedPacketHandler
-	retransmissionQueue   *retransmissionQueue
 	framer                *framer
 	connFlowController    *connectionFlowController
 	tokenStoreKey         string                    // only set for the client
@@ -307,7 +306,6 @@ var newConnection = func(
 		destConnID,
 		func(token protocol.StatelessResetToken) { runner.AddResetToken(token, &w.pathReceiver) },
 		runner.RemoveResetToken,
-		s.queueControlFrame,
 	)
 	s.connIDGenerator = newConnIDGenerator(
 		runner,
@@ -315,7 +313,6 @@ var newConnection = func(
 		clientDestConnID,
 		statelessResetter,
 		&w.pathReceiver,
-		s.queueControlFrame,
 		connIDGenerator,
 	)
 	s.preSetup(&w.pathReceiver)
@@ -383,7 +380,7 @@ var newConnection = func(
 		s.version,
 	)
 	s.cryptoStreamHandler = cs
-	s.packer = newPacketPacker(srcConnID, s.connIDManager.Get, s.cryptoStreamManager, s.sentPacketHandler, s.retransmissionQueue, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective, s.qlogger)
+	s.packer = newPacketPacker(srcConnID, s.connIDManager.Get, s.cryptoStreamManager, s.sentPacketHandler, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective, s.qlogger)
 	s.unpacker = newPacketUnpacker(cs, s.srcConnIDLen)
 	return w
 }
@@ -437,7 +434,6 @@ var newClientConnection = func(
 		destConnID,
 		func(token protocol.StatelessResetToken) { runner.AddResetToken(token, &w.pathReceiver) },
 		runner.RemoveResetToken,
-		s.queueControlFrame,
 	)
 	s.connIDGenerator = newConnIDGenerator(
 		runner,
@@ -445,7 +441,6 @@ var newClientConnection = func(
 		protocol.ConnectionID{},
 		statelessResetter,
 		&w.pathReceiver,
-		s.queueControlFrame,
 		connIDGenerator,
 	)
 	s.ctx, s.ctxCancel = context.WithCancelCause(ctx)
@@ -521,7 +516,7 @@ var newClientConnection = func(
 	)
 	s.cryptoStreamHandler = cs
 	s.unpacker = newPacketUnpacker(cs, s.srcConnIDLen)
-	s.packer = newPacketPacker(srcConnID, s.connIDManager.Get, s.cryptoStreamManager, s.sentPacketHandler, s.retransmissionQueue, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective, s.qlogger)
+	s.packer = newPacketPacker(srcConnID, s.connIDManager.Get, s.cryptoStreamManager, s.sentPacketHandler, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective, s.qlogger)
 	if token != nil {
 		s.packer.SetToken(token.data)
 	}
@@ -533,7 +528,6 @@ func (c *Conn) preSetup(r *pathReceiver) {
 	c.largestRcvdAppData = protocol.InvalidPacketNumber
 	c.cryptoStreamManager = newCryptoStreamManager(c.perspective)
 	c.sendQueue = newSendQueue(c.conn)
-	c.retransmissionQueue = newRetransmissionQueue()
 	c.frameParser = *wire.NewFrameParser(
 		c.config.EnableDatagrams,
 		c.config.EnableStreamResetPartialDelivery,
@@ -556,7 +550,7 @@ func (c *Conn) preSetup(r *pathReceiver) {
 	c.streamsMap = newStreamsMap(
 		c.ctx,
 		c,
-		c.queueControlFrame,
+		c.updateStreamsBlocked,
 		c.queueMaxStreams,
 		c.newFlowController,
 		uint64(c.config.MaxIncomingStreams),
@@ -564,7 +558,7 @@ func (c *Conn) preSetup(r *pathReceiver) {
 		c.config.RequireStreamCreditRelease,
 		c.perspective,
 	)
-	c.framer = newFramer(c.connFlowController)
+	c.framer = newFramer(c.connFlowController, c.connIDManager, c.connIDGenerator)
 	c.receivedPackets.Init(r)
 	c.notifyReceivedPacket = make(chan struct{}, 1)
 	c.closeChan = make(chan struct{}, 1)
@@ -610,10 +604,6 @@ func (c *Conn) run() (err error) {
 
 runLoop:
 	for {
-		if c.framer.QueuedTooManyControlFrames() {
-			c.setCloseError(&closeError{err: &qerr.TransportError{ErrorCode: InternalError}})
-			break runLoop
-		}
 		// Close immediately if requested
 		select {
 		case <-c.closeChan:
@@ -699,7 +689,7 @@ runLoop:
 		if keepAliveTime := c.nextKeepAliveTime(); !keepAliveTime.IsZero() && !now.Before(keepAliveTime) {
 			// send a PING frame since there is no activity in the connection
 			c.logger.Debugf("Sending a keep-alive PING to keep the connection alive.")
-			c.framer.QueueControlFrame(&wire.PingFrame{})
+			c.framer.QueuePing()
 			c.keepAlivePingSent = true
 		} else if !c.handshakeComplete && now.Sub(c.creationTime) >= c.config.handshakeTimeout() {
 			c.destroyImpl(qerr.ErrHandshakeTimeout)
@@ -718,7 +708,7 @@ runLoop:
 		if c.perspective == protocol.PerspectiveClient {
 			pm := c.pathManagerOutgoing.Load()
 			if pm != nil {
-				id, tr, ok := pm.ShouldSwitchPath()
+				id, tr, ok := pm.ApplyPathChanges()
 				if ok {
 					c.connIDManager.SwitchToPath(id)
 					c.switchToNewPath(tr, now)
@@ -994,16 +984,13 @@ func (c *Conn) handleHandshakeComplete(now monotime.Time) error {
 		if err := c.cryptoStreamManager.Write(protocol.Encryption1RTT, ticket); err != nil {
 			return err
 		}
-		if cf := c.cryptoStreamManager.PopCryptoFrame(protocol.Encryption1RTT, protocol.MaxByteCount); cf != nil {
-			c.queueControlFrame(cf)
-		}
 	}
 	token, err := c.tokenGenerator.NewToken(c.conn.RemoteAddr(), c.rttStats.SmoothedRTT(), c.version)
 	if err != nil {
 		return err
 	}
-	c.queueControlFrame(&wire.NewTokenFrame{Token: token})
-	c.queueControlFrame(&wire.HandshakeDoneFrame{})
+	c.framer.QueueNewToken(token)
+	c.framer.QueueHandshakeDone()
 	return nil
 }
 
@@ -1050,7 +1037,7 @@ func (c *Conn) handlePackets() (wasProcessed bool, _ error) {
 		if processed {
 			wasProcessed = true
 		}
-		// Prioritize sending of new CRYPTO data.
+		// Prioritize sending of CRYPTO data.
 		// This is especially relevant when processing 0-RTT packets.
 		if !c.handshakeComplete &&
 			(c.cryptoStreamManager.HasData(protocol.EncryptionInitial) || c.cryptoStreamManager.HasData(protocol.EncryptionHandshake)) {
@@ -1339,7 +1326,7 @@ func (c *Conn) handleShortHeaderPacket(
 	if err != nil {
 		return true, err
 	}
-	c.queueControlFrame(&wire.NewTokenFrame{Token: token})
+	c.framer.QueueNewToken(token)
 	initialPacketSize := protocol.ByteCount(cmp.Or(c.config.InitialPacketSize, protocol.MinInitialPacketSize))
 	c.sentPacketHandler.MigratedPath(p.rcvTime, initialPacketSize, c.conn.capabilities().ECN)
 	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(initialPacketSize)))
@@ -2161,7 +2148,7 @@ func (c *Conn) handleHandshakeEvents(now monotime.Time) error {
 func (c *Conn) handlePathChallengeFrame(f *wire.PathChallengeFrame, path pathID, now monotime.Time) error {
 	resp := &wire.PathResponseFrame{Data: f.Data}
 	if path == activePathID {
-		c.queueControlFrame(resp)
+		c.framer.QueuePathResponse(resp)
 		return nil
 	}
 	// The Transport is unknown for the path that the connection was dialed on, and for closed paths.
@@ -2169,7 +2156,7 @@ func (c *Conn) handlePathChallengeFrame(f *wire.PathChallengeFrame, path pathID,
 	// TODO: drop the PATH_CHALLENGE once closing a path unregisters its pathReceiver.
 	tr, ok := c.getPathManager().Transport(path)
 	if !ok {
-		c.queueControlFrame(resp)
+		c.framer.QueuePathResponse(resp)
 		return nil
 	}
 	// the response is sent directly, so enforce the send loop's limit on tracked packets
@@ -3187,13 +3174,13 @@ func (c *Conn) tryQueueingUndecryptablePacket(p receivedPacket, pt qlog.PacketTy
 	c.undecryptablePackets = append(c.undecryptablePackets, receivedPacketWithChecksum{receivedPacket: p, checksum: datagramPayloadChecksum})
 }
 
-func (c *Conn) queueControlFrame(f wire.Frame) {
-	c.framer.QueueControlFrame(f)
+func (c *Conn) queueMaxStreams(t protocol.StreamType, num protocol.StreamNum) {
+	c.framer.QueueMaxStreams(t, num)
 	c.scheduleSending()
 }
 
-func (c *Conn) queueMaxStreams(t protocol.StreamType, num protocol.StreamNum) {
-	c.framer.QueueMaxStreams(t, num)
+func (c *Conn) updateStreamsBlocked(t protocol.StreamType, limit protocol.StreamNum, blocked bool) {
+	c.framer.UpdateStreamsBlocked(t, limit, blocked)
 	c.scheduleSending()
 }
 
@@ -3238,6 +3225,11 @@ func (c *Conn) recordStreamPriorityUpdated(id protocol.StreamID, urgency int8, i
 			Incremental: incremental,
 		})
 	}
+}
+
+func (c *Conn) supportsResetStreamAt() bool {
+	p := c.peerParams.Load()
+	return p != nil && p.EnableResetStreamAt
 }
 
 // SendDatagram sends a message using a QUIC datagram, as specified in RFC 9221,
