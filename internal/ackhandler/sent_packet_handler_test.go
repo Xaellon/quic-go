@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/quic-go/quic-go/internal/congestion"
 	"github.com/quic-go/quic-go/internal/mocks"
 	"github.com/quic-go/quic-go/internal/monotime"
 	"github.com/quic-go/quic-go/internal/protocol"
@@ -115,6 +116,7 @@ func testSentPacketHandlerSendAndAcknowledge(t *testing.T, encLevel protocol.Enc
 		&utils.ConnectionStats{},
 		false,
 		false,
+		congestion.AlgorithmNewReno,
 		nil,
 		protocol.PerspectiveClient,
 		nil,
@@ -176,6 +178,7 @@ func TestSentPacketHandlerAcknowledgeSkippedPacket(t *testing.T) {
 		&utils.ConnectionStats{},
 		false,
 		false,
+		congestion.AlgorithmNewReno,
 		nil,
 		protocol.PerspectiveClient,
 		nil,
@@ -219,6 +222,7 @@ func TestSentPacketHandlerRTTAckEliciting(t *testing.T) {
 		&utils.ConnectionStats{},
 		false,
 		false,
+		congestion.AlgorithmNewReno,
 		nil,
 		protocol.PerspectiveClient,
 		&eventRecorder,
@@ -323,6 +327,7 @@ func TestSentPacketHandlerRTTAcrossPacketNumberSpaces(t *testing.T) {
 		&utils.ConnectionStats{},
 		false,
 		false,
+		congestion.AlgorithmNewReno,
 		nil,
 		protocol.PerspectiveClient,
 		nil,
@@ -363,7 +368,7 @@ func TestSentPacketHandlerRTTAcrossPacketNumberSpaces(t *testing.T) {
 func TestSentPacketHandlerCongestionAcrossPacketNumberSpaces(t *testing.T) {
 	var eventRecorder events.Recorder
 	sph := NewSentPacketHandler(
-		0, 1200, utils.NewRTTStats(), &utils.ConnectionStats{}, true, false,
+		0, 1200, utils.NewRTTStats(), &utils.ConnectionStats{}, true, false, congestion.AlgorithmNewReno,
 		nil, protocol.PerspectiveServer, &eventRecorder, utils.DefaultLogger,
 	)
 	var packets packetTracker
@@ -429,6 +434,7 @@ func testSentPacketHandlerRTTAckDelays(t *testing.T, encLevel protocol.Encryptio
 		&utils.ConnectionStats{},
 		false,
 		false,
+		congestion.AlgorithmNewReno,
 		nil,
 		protocol.PerspectiveClient,
 		nil,
@@ -520,6 +526,7 @@ func testSentPacketHandlerAmplificationLimitServer(t *testing.T, addressValidate
 		&utils.ConnectionStats{},
 		addressValidated,
 		false,
+		congestion.AlgorithmNewReno,
 		nil,
 		protocol.PerspectiveServer,
 		nil,
@@ -592,6 +599,7 @@ func testSentPacketHandlerAmplificationLimitClient(t *testing.T, dropHandshake b
 		&utils.ConnectionStats{},
 		true,
 		false,
+		congestion.AlgorithmNewReno,
 		nil,
 		protocol.PerspectiveClient,
 		&eventRecorder,
@@ -650,6 +658,7 @@ func TestSentPacketHandlerDelayBasedLossDetection(t *testing.T) {
 		&utils.ConnectionStats{},
 		true,
 		false,
+		congestion.AlgorithmNewReno,
 		nil,
 		protocol.PerspectiveServer,
 		&eventRecorder,
@@ -735,6 +744,7 @@ func TestSentPacketHandlerPacketBasedLossDetection(t *testing.T) {
 				&utils.ConnectionStats{},
 				true,
 				false,
+				congestion.AlgorithmNewReno,
 				nil,
 				protocol.PerspectiveServer,
 				nil,
@@ -824,6 +834,7 @@ func TestSentPacketHandlerAdaptiveTimeThreshold(t *testing.T) {
 		&utils.ConnectionStats{},
 		true,
 		false,
+		congestion.AlgorithmNewReno,
 		nil,
 		protocol.PerspectiveServer,
 		&eventRecorder,
@@ -979,6 +990,7 @@ func testSentPacketHandlerPTO(t *testing.T, encLevel protocol.EncryptionLevel, p
 		&utils.ConnectionStats{},
 		true,
 		false,
+		congestion.AlgorithmNewReno,
 		nil,
 		protocol.PerspectiveServer,
 		&eventRecorder,
@@ -1207,6 +1219,7 @@ func TestSentPacketHandlerPacketNumberSpacesPTO(t *testing.T) {
 		&utils.ConnectionStats{},
 		true,
 		false,
+		congestion.AlgorithmNewReno,
 		nil,
 		protocol.PerspectiveServer,
 		nil,
@@ -1309,6 +1322,7 @@ func TestSentPacketHandler0RTT(t *testing.T) {
 		&utils.ConnectionStats{},
 		true,
 		false,
+		congestion.AlgorithmNewReno,
 		nil,
 		protocol.PerspectiveClient,
 		&eventRecorder,
@@ -1372,6 +1386,7 @@ func TestSentPacketHandlerCongestion(t *testing.T) {
 		&utils.ConnectionStats{},
 		true,
 		false,
+		congestion.AlgorithmNewReno,
 		nil,
 		protocol.PerspectiveServer,
 		nil,
@@ -1425,8 +1440,8 @@ func TestSentPacketHandlerCongestion(t *testing.T) {
 	gomock.InOrder(
 		cong.EXPECT().MaybeExitSlowStart(),
 		cong.EXPECT().OnCongestionEvent(pns[0]),
-		cong.EXPECT().OnPacketAcked(pns[2], protocol.ByteCount(1000), protocol.ByteCount(5000)),
-		cong.EXPECT().OnPacketAcked(pns[3], protocol.ByteCount(1000), protocol.ByteCount(5000)),
+		cong.EXPECT().OnPacketAcked(pns[2], protocol.ByteCount(1000), protocol.ByteCount(5000), gomock.Any()),
+		cong.EXPECT().OnPacketAcked(pns[3], protocol.ByteCount(1000), protocol.ByteCount(5000), gomock.Any()),
 	)
 	_, err := sph.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(pns[2], pns[3])}, protocol.EncryptionInitial, ackTime)
 	require.NoError(t, err)
@@ -1475,6 +1490,7 @@ func testSentPacketHandlerRetry(t *testing.T, rtt, expectedRTT time.Duration) {
 		&utils.ConnectionStats{},
 		true,
 		false,
+		congestion.AlgorithmNewReno,
 		nil,
 		protocol.PerspectiveClient,
 		&eventRecorder,
@@ -1537,6 +1553,7 @@ func TestSentPacketHandlerRetryAfterPTO(t *testing.T) {
 		&utils.ConnectionStats{},
 		true,
 		false,
+		congestion.AlgorithmNewReno,
 		nil,
 		protocol.PerspectiveClient,
 		&eventRecorder,
@@ -1575,7 +1592,7 @@ func TestSentPacketHandlerECN(t *testing.T) {
 	cong := mocks.NewMockSendAlgorithm(mockCtrl)
 	cong.EXPECT().GetCongestionWindow().AnyTimes()
 	cong.EXPECT().OnPacketSent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
-	cong.EXPECT().OnPacketAcked(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+	cong.EXPECT().OnPacketAcked(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
 	cong.EXPECT().MaybeExitSlowStart().AnyTimes()
 	ecnHandler := NewMockECNHandler(mockCtrl)
 	rttStats := utils.NewRTTStats()
@@ -1586,6 +1603,7 @@ func TestSentPacketHandlerECN(t *testing.T) {
 		&utils.ConnectionStats{},
 		true,
 		true,
+		congestion.AlgorithmNewReno,
 		nil,
 		protocol.PerspectiveClient,
 		nil,
@@ -1629,11 +1647,11 @@ func TestSentPacketHandlerECN(t *testing.T) {
 	cong.EXPECT().OnCongestionEvent(gomock.Any())
 	ecnHandler.EXPECT().LostPacket(pns[0])
 	ecnHandler.EXPECT().LostPacket(ackOnly) // ACK-only packets are reported as lost as well
-	ecnHandler.EXPECT().HandleNewlyAcked(gomock.Any(), int64(10), int64(11), int64(12)).DoAndReturn(func(packets []packetWithPacketNumber, _, _, _ int64) bool {
+	ecnHandler.EXPECT().HandleNewlyAcked(gomock.Any(), int64(10), int64(11), int64(12)).DoAndReturn(func(packets []packetWithPacketNumber, _, _, _ int64) int64 {
 		require.Len(t, packets, 2)
 		require.Equal(t, pns[2], packets[0].PacketNumber)
 		require.Equal(t, pns[3], packets[1].PacketNumber)
-		return false
+		return 0
 	})
 	_, err := sph.ReceivedAck(
 		&wire.AckFrame{
@@ -1652,8 +1670,8 @@ func TestSentPacketHandlerECN(t *testing.T) {
 	now = now.Add(100 * time.Millisecond)
 	pn := sendPacket(t, now, protocol.ECT0)
 	gomock.InOrder(
-		ecnHandler.EXPECT().HandleNewlyAcked(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true),
-		cong.EXPECT().OnECNCongestionEvent(pn),
+		ecnHandler.EXPECT().HandleNewlyAcked(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(1)),
+		cong.EXPECT().OnECNCongestionEvent(pn, int64(1), now.Add(100*time.Millisecond)),
 		cong.EXPECT().OnCongestionEvent(pns[1]),
 		ecnHandler.EXPECT().LostPacket(pns[1]),
 		cong.EXPECT().OnSpuriousLoss(pns[0]),
@@ -1673,10 +1691,10 @@ func TestSentPacketHandlerECN(t *testing.T) {
 	pns[0] = sendPacket(t, now, protocol.ECT1)
 	pns[1] = sendPacket(t, now, protocol.ECT1)
 	ecnHandler.EXPECT().HandleNewlyAcked(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(packets []packetWithPacketNumber, _, _, _ int64) bool {
+		func(packets []packetWithPacketNumber, _, _, _ int64) int64 {
 			require.Len(t, packets, 1)
 			require.Equal(t, pns[1], packets[0].PacketNumber)
-			return false
+			return 0
 		},
 	)
 	now = now.Add(100 * time.Millisecond)
@@ -1695,8 +1713,8 @@ func TestSentPacketHandlerECN(t *testing.T) {
 	pns[0] = sendPacket(t, now, protocol.ECT1)
 
 	gomock.InOrder(
-		ecnHandler.EXPECT().HandleNewlyAcked(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true),
-		cong.EXPECT().OnECNCongestionEvent(pns[0]),
+		ecnHandler.EXPECT().HandleNewlyAcked(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(3)),
+		cong.EXPECT().OnECNCongestionEvent(pns[0], int64(3), now.Add(100*time.Millisecond)),
 	)
 	_, err = sph.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(pns[0])}, protocol.Encryption1RTT, now.Add(100*time.Millisecond))
 	require.NoError(t, err)
@@ -1723,7 +1741,7 @@ func TestSentPacketHandlerPathProbeBeforeLossTime(t *testing.T) {
 	for range 20 { // reduce the mean deviation
 		rttStats.UpdateRTT(rtt, 0)
 	}
-	sph := NewSentPacketHandler(0, 1200, rttStats, &utils.ConnectionStats{}, true, false, nil, protocol.PerspectiveClient, nil, utils.DefaultLogger)
+	sph := NewSentPacketHandler(0, 1200, rttStats, &utils.ConnectionStats{}, true, false, congestion.AlgorithmNewReno, nil, protocol.PerspectiveClient, nil, utils.DefaultLogger)
 	sph.DropPackets(protocol.EncryptionInitial, monotime.Now())
 	sph.DropPackets(protocol.EncryptionHandshake, monotime.Now())
 
@@ -1757,6 +1775,7 @@ func TestSentPacketHandlerPathProbe(t *testing.T) {
 		&utils.ConnectionStats{},
 		true,
 		false,
+		congestion.AlgorithmNewReno,
 		nil,
 		protocol.PerspectiveClient,
 		nil,
@@ -1842,6 +1861,7 @@ func TestSentPacketHandlerPathProbeAckAndLoss(t *testing.T) {
 		&utils.ConnectionStats{},
 		true,
 		false,
+		congestion.AlgorithmNewReno,
 		nil,
 		protocol.PerspectiveClient,
 		&eventRecorder,
@@ -1929,6 +1949,7 @@ func testSentPacketHandlerRandomized(t *testing.T, seed uint64) {
 		&utils.ConnectionStats{},
 		true,
 		false,
+		congestion.AlgorithmNewReno,
 		nil,
 		protocol.PerspectiveClient,
 		nil,
@@ -2000,6 +2021,7 @@ func TestSentPacketHandlerSpuriousLoss(t *testing.T) {
 		connStats,
 		true,
 		false,
+		congestion.AlgorithmNewReno,
 		nil,
 		protocol.PerspectiveClient,
 		&eventRecorder,
@@ -2204,6 +2226,7 @@ func benchmarkSendAndAcknowledge(b *testing.B, ackEvery, inFlight int) {
 		&utils.ConnectionStats{},
 		true,
 		false,
+		congestion.AlgorithmNewReno,
 		nil,
 		protocol.PerspectiveClient,
 		nil,

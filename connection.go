@@ -324,6 +324,7 @@ var newConnection = func(
 		&s.connStats,
 		clientAddressValidated,
 		s.conn.capabilities().ECN,
+		s.config.CongestionControl,
 		s.receivedPacketHandler.IgnorePacketsBelow,
 		s.perspective,
 		congestion.Bandwidth(s.config.MaxPacingRate),
@@ -464,6 +465,7 @@ var newClientConnection = func(
 		&s.connStats,
 		false, // has no effect
 		s.conn.capabilities().ECN,
+		s.config.CongestionControl,
 		s.receivedPacketHandler.IgnorePacketsBelow,
 		s.perspective,
 		congestion.Bandwidth(s.config.MaxPacingRate),
