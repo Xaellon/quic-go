@@ -30,7 +30,7 @@ func TestBBRSamplingAndReordering(t *testing.T) {
 	for i, pn := range []protocol.PacketNumber{2, 1} {
 		*inflight = protocol.ByteCount(1-i) * 1280
 		at := now.Add(time.Duration(100+i) * time.Millisecond)
-		b.OnPacketAcked(pn, 1280, *inflight+1280)
+		b.OnPacketAcked(pn, 1280, *inflight+1280, at)
 		b.OnAcksEnd(*inflight+1280, at)
 	}
 	if b.sampler.TotalBytesAcked() != 2560 || !b.sampler.connectionStateMap.IsEmpty() || b.minRtt == 0 {
@@ -104,12 +104,13 @@ func TestBBRECNDoesNotReportPacketLoss(t *testing.T) {
 
 	// Exercise the callback in ACK processing order even though BBR disables ECN.
 	prior := *inflight
-	b.OnECNCongestionEvent(2)
-	b.OnPacketAcked(1, 1200, prior)
+	at := now.Add(100 * time.Millisecond)
+	b.OnECNCongestionEvent(2, 1, at)
+	b.OnPacketAcked(1, 1200, prior, at)
 	*inflight -= 1200
-	b.OnPacketAcked(2, 800, prior)
+	b.OnPacketAcked(2, 800, prior, at)
 	*inflight -= 800
-	b.OnAcksEnd(prior, now.Add(100*time.Millisecond))
+	b.OnAcksEnd(prior, at)
 
 	if got := b.sampler.TotalBytesAcked(); got != 2000 {
 		t.Errorf("acked bytes = %d, want 2000", got)
@@ -336,9 +337,10 @@ func TestBBRStartupPacingLimitRequiresDelivery(t *testing.T) {
 	now := monotime.Now()
 	*inflight = 1280
 	b.OnPacketSent(now, 1, 1280, true)
-	b.OnPacketAcked(1, 1280, 1280)
+	at := now.Add(time.Millisecond)
+	b.OnPacketAcked(1, 1280, 1280, at)
 	*inflight = 0
-	b.OnAcksEnd(1280, now.Add(time.Millisecond))
+	b.OnAcksEnd(1280, at)
 	if !b.lastSampleIsAppLimited || b.isAtFullBandwidth {
 		t.Fatal("a fast ACK cleared the application-limited state")
 	}
@@ -398,7 +400,7 @@ func TestBBRProbeRTTLifecycle(t *testing.T) {
 			b.OnPacketSent(sent, pn, 1280, true)
 			prior := *inflight
 			at := sent.Add(50 * time.Millisecond)
-			b.OnPacketAcked(pn, 1280, prior)
+			b.OnPacketAcked(pn, 1280, prior, at)
 			*inflight -= 1280
 			b.OnAcksEnd(prior, at)
 			return at

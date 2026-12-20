@@ -31,27 +31,26 @@ func NewSentPacketHandlerWithPacingRate(
 	connStats *utils.ConnectionStats,
 	clientAddressValidated bool,
 	enableECN bool,
+	cc congestion.Algorithm,
 	ignorePacketsBelow func(protocol.PacketNumber),
 	pers protocol.Perspective,
 	rate congestion.Bandwidth,
 	tracer qlogwriter.Recorder,
 	logger utils.Logger,
 ) SentPacketHandler {
-	h := newSentPacketHandler(initialPN, initialMaxDatagramSize, rttStats, connStats, clientAddressValidated, enableECN, ignorePacketsBelow, pers, rate, tracer, logger).(*sentPacketHandler)
+	h := newSentPacketHandler(initialPN, initialMaxDatagramSize, rttStats, connStats, clientAddressValidated, enableECN, cc, ignorePacketsBelow, pers, rate, tracer, logger)
 	if rate == 0 {
 		return h
 	}
 	return &bbrPacketHandler{sentPacketHandler: h, maxDatagramSize: initialMaxDatagramSize}
 }
 
-func (h *sentPacketHandler) resetCongestionController(size protocol.ByteCount) {
+func (h *sentPacketHandler) resetCongestionController(size protocol.ByteCount, prague bool) {
 	if h.maxPacingRate > 0 {
-		h.enableECN = false
-		h.ecnTracker = nil
 		h.congestion = congestion.NewBbrSender(h.rttStats, size, h.maxPacingRate, func() protocol.ByteCount { return h.bytesInFlight }, h.connStats)
 		return
 	}
-	h.congestion = congestion.NewRenoSender(h.rttStats, size, h.qlogger)
+	h.congestion = congestion.NewRenoSender(h.rttStats, size, prague, h.qlogger)
 }
 
 func (h *bbrPacketHandler) controller() bbrController {
@@ -101,7 +100,7 @@ func (h *bbrPacketHandler) QueueProbePacket(space protocol.PacketNumberSpace) bo
 
 func (h *bbrPacketHandler) ResetForRetry(now monotime.Time) {
 	h.sentPacketHandler.ResetForRetry(now)
-	h.resetCongestionController(h.maxDatagramSize)
+	h.resetCongestionController(h.maxDatagramSize, false)
 }
 
 func (h *bbrPacketHandler) SetMaxDatagramSize(size protocol.ByteCount) {

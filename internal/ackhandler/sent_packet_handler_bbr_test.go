@@ -9,6 +9,10 @@ import (
 	"github.com/quic-go/quic-go/internal/protocol"
 	"github.com/quic-go/quic-go/internal/utils"
 	"github.com/quic-go/quic-go/internal/wire"
+	"github.com/quic-go/quic-go/qlog"
+	"github.com/quic-go/quic-go/testutils/events"
+
+	"github.com/stretchr/testify/require"
 )
 
 type recordedBBR struct {
@@ -28,7 +32,7 @@ func (r *recordedBBR) OnPacketNeutered(pn protocol.PacketNumber) {
 }
 
 func testBBRHandler(rate congestion.Bandwidth) SentPacketHandler {
-	return NewSentPacketHandlerWithPacingRate(0, 1280, utils.NewRTTStats(), &utils.ConnectionStats{}, true, true, nil, protocol.PerspectiveClient, rate, nil, utils.DefaultLogger)
+	return NewSentPacketHandlerWithPacingRate(0, 1280, utils.NewRTTStats(), &utils.ConnectionStats{}, true, true, congestion.AlgorithmNewReno, nil, protocol.PerspectiveClient, rate, nil, utils.DefaultLogger)
 }
 
 func sendBBRTestPacket(h SentPacketHandler, now monotime.Time) protocol.PacketNumber {
@@ -44,6 +48,59 @@ func TestBBRSelectionAndECN(t *testing.T) {
 	h := testBBRHandler(1_000_000).(*bbrPacketHandler)
 	if h.enableECN || h.ecnTracker != nil || h.ECNMode(true) != protocol.ECNUnsupported {
 		t.Fatal("BBRv1 advertised unsupported ECN behavior")
+	}
+}
+
+func TestBBRAndPragueSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cc        congestion.Algorithm
+		rate      congestion.Bandwidth
+		enableECN bool
+		wantECN   protocol.ECN
+		wantCC    string
+	}{
+		{"NewReno", congestion.AlgorithmNewReno, 0, true, protocol.ECT0, "newreno"},
+		{"Prague", congestion.AlgorithmPrague, 0, true, protocol.ECT1, "prague"},
+		{"Prague without ECN", congestion.AlgorithmPrague, 0, false, protocol.ECNUnsupported, "newreno"},
+		{"BBR overrides NewReno", congestion.AlgorithmNewReno, 1_000_000, true, protocol.ECNUnsupported, "bbr"},
+		{"BBR overrides Prague", congestion.AlgorithmPrague, 1_000_000, true, protocol.ECNUnsupported, "bbr"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var log events.Recorder
+			h := NewSentPacketHandlerWithPacingRate(
+				0, 1280, utils.NewRTTStats(), &utils.ConnectionStats{}, true, tc.enableECN, tc.cc,
+				nil, protocol.PerspectiveClient, tc.rate, &log, utils.DefaultLogger,
+			)
+			checkController := func(want string) {
+				t.Helper()
+				evs := log.Events(qlog.RecoveryParametersSet{})
+				require.Len(t, evs, 1)
+				require.Equal(t, want, evs[0].(qlog.RecoveryParametersSet).CongestionController)
+				if bbr, ok := h.(*bbrPacketHandler); ok {
+					require.Equal(t, "bbr", want)
+					require.Implements(t, (*bbrController)(nil), bbr.congestion)
+					require.Nil(t, bbr.ecnTracker)
+				} else {
+					require.NotEqual(t, "bbr", want)
+				}
+				log.Clear()
+			}
+			now := monotime.Now()
+			h.DropPackets(protocol.EncryptionInitial, now)
+			h.DropPackets(protocol.EncryptionHandshake, now)
+			require.Equal(t, tc.wantECN, h.ECNMode(true))
+			checkController(tc.wantCC)
+			h.MigratedPath(now, 1200, false)
+			require.Equal(t, protocol.ECNUnsupported, h.ECNMode(true))
+			if tc.wantCC == "prague" {
+				checkController("newreno")
+			} else {
+				checkController(tc.wantCC)
+			}
+			h.MigratedPath(now.Add(time.Second), 1280, true)
+			checkController(tc.wantCC)
+		})
 	}
 }
 

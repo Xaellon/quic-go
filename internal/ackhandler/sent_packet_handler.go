@@ -130,6 +130,7 @@ type sentPacketHandler struct {
 
 	enableECN  bool
 	ecnTracker ecnHandler
+	prague     bool
 
 	perspective protocol.Perspective
 
@@ -149,12 +150,13 @@ func NewSentPacketHandler(
 	connStats *utils.ConnectionStats,
 	clientAddressValidated bool,
 	enableECN bool,
+	cc congestion.Algorithm,
 	ignorePacketsBelow func(protocol.PacketNumber),
 	pers protocol.Perspective,
 	qlogger qlogwriter.Recorder,
 	logger utils.Logger,
 ) SentPacketHandler {
-	return newSentPacketHandler(initialPN, initialMaxDatagramSize, rttStats, connStats, clientAddressValidated, enableECN, ignorePacketsBelow, pers, 0, qlogger, logger)
+	return newSentPacketHandler(initialPN, initialMaxDatagramSize, rttStats, connStats, clientAddressValidated, enableECN, cc, ignorePacketsBelow, pers, 0, qlogger, logger)
 }
 
 func newSentPacketHandler(
@@ -164,12 +166,18 @@ func newSentPacketHandler(
 	connStats *utils.ConnectionStats,
 	clientAddressValidated bool,
 	enableECN bool,
+	cc congestion.Algorithm,
 	ignorePacketsBelow func(protocol.PacketNumber),
 	pers protocol.Perspective,
 	maxPacingRate congestion.Bandwidth,
 	qlogger qlogwriter.Recorder,
 	logger utils.Logger,
-) SentPacketHandler {
+) *sentPacketHandler {
+	// This BBR implementation disables ECN.
+	enableECN = enableECN && maxPacingRate == 0
+	// Prague requires ECN.
+	prague := cc == congestion.AlgorithmPrague && enableECN
+
 	h := &sentPacketHandler{
 		peerCompletedAddressValidation: pers == protocol.PerspectiveServer,
 		peerAddressValidated:           pers == protocol.PerspectiveClient || clientAddressValidated,
@@ -189,14 +197,20 @@ func newSentPacketHandler(
 		connStats:          connStats,
 		maxPacingRate:      maxPacingRate,
 		ignorePacketsBelow: ignorePacketsBelow,
+		prague:             prague,
 		perspective:        pers,
 		qlogger:            qlogger,
 		logger:             logger,
 	}
-	h.resetCongestionController(initialMaxDatagramSize)
-	if enableECN && maxPacingRate == 0 {
+	h.resetCongestionController(initialMaxDatagramSize, prague)
+	if enableECN {
 		h.enableECN = true
-		h.ecnTracker = newECNTracker(logger, qlogger)
+		// Prague sets ECT(1) on all packets (draft-briscoe-iccrg-prague-congestion-control-04, Section 2.2).
+		ect := protocol.ECT0
+		if prague {
+			ect = protocol.ECT1
+		}
+		h.ecnTracker = newECNTracker(ect, logger, qlogger)
 	}
 	h.connStats.CongestionWindow.Store(uint64(h.congestion.GetCongestionWindow()))
 	h.qlogRecoveryParametersSet(true)
@@ -217,6 +231,11 @@ func (h *sentPacketHandler) qlogRecoveryParametersSet(initial bool) {
 		ev.InitialCongestionWindow = h.congestion.GetCongestionWindow()
 		ev.InitialRTT = h.rttStats.SmoothedRTT()
 		ev.CongestionController = "newreno"
+		if h.prague && h.enableECN {
+			ev.CongestionController = "prague"
+		} else if h.maxPacingRate > 0 {
+			ev.CongestionController = "bbr"
+		}
 	}
 	h.qlogger.RecordEvent(ev)
 }
@@ -506,9 +525,8 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 	if len(ackedPackets) > 0 {
 		// Only inform the ECN tracker about new 1-RTT ACKs if the ACK increases the largest acked.
 		if encLevel == protocol.Encryption1RTT && h.ecnTracker != nil && largestAcked > pnSpace.largestAcked {
-			congested := h.ecnTracker.HandleNewlyAcked(ackedPackets, int64(ack.ECT0), int64(ack.ECT1), int64(ack.ECNCE))
-			if congested {
-				h.congestion.OnECNCongestionEvent(largestAcked)
+			if newECNCE := h.ecnTracker.HandleNewlyAcked(ackedPackets, int64(ack.ECT0), int64(ack.ECT1), int64(ack.ECNCE)); newECNCE > 0 {
+				h.congestion.OnECNCongestionEvent(largestAcked, newECNCE, rcvTime)
 			}
 		}
 
@@ -530,7 +548,7 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 	var acked1RTTPacket bool
 	for _, p := range ackedPackets {
 		if p.IncludedInBytesInFlight {
-			h.congestion.OnPacketAcked(p.PacketNumber, p.Length, priorInFlight)
+			h.congestion.OnPacketAcked(p.PacketNumber, p.Length, priorInFlight, rcvTime)
 		}
 		if p.EncryptionLevel == protocol.Encryption1RTT {
 			acked1RTTPacket = true
@@ -1321,7 +1339,7 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 	for pn := range h.hist.PathProbes() {
 		h.hist.RemovePathProbe(pn)
 	}
-	h.resetCongestionController(initialMaxDatagramSize)
+	h.resetCongestionController(initialMaxDatagramSize, h.prague && enableECN)
 	h.connStats.CongestionWindow.Store(uint64(h.congestion.GetCongestionWindow()))
 	if h.ecnTracker != nil {
 		h.enableECN = enableECN
