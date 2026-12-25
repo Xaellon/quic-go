@@ -62,6 +62,14 @@ func (h *ReceivedPacketHandler) IgnorePacketsBelow(pn protocol.PacketNumber) {
 	h.appDataPackets.IgnoreBelow(pn)
 }
 
+func (h *ReceivedPacketHandler) HandleAckFrequencyFrame(f *wire.AckFrequencyFrame) error {
+	return h.appDataPackets.HandleAckFrequencyFrame(f)
+}
+
+func (h *ReceivedPacketHandler) HandleImmediateAckFrame() {
+	h.appDataPackets.QueueACK()
+}
+
 func (h *ReceivedPacketHandler) DropPackets(encLevel protocol.EncryptionLevel) {
 	//nolint:exhaustive // 1-RTT packet number space is never dropped.
 	switch encLevel {
