@@ -153,6 +153,21 @@ func TestAppDataReceivedPacketTrackerQueuesECNCE(t *testing.T) {
 	require.NotNil(t, ack)
 	require.Equal(t, protocol.PacketNumber(1), ack.LargestAcked())
 	require.EqualValues(t, 1, ack.ECNCE)
+
+	// by default, every ECN-CE marked packet is acknowledged immediately
+	require.NoError(t, tr.ReceivedPacket(2, protocol.ECNCE, monotime.Now(), true))
+	require.NotNil(t, tr.GetAckFrame(monotime.Now(), true))
+
+	// with a threshold larger than 1, only the first one is
+	f := &wire.AckFrequencyFrame{AckElicitingThreshold: 10, RequestMaxAckDelay: MaxAckDelay}
+	require.NoError(t, tr.HandleAckFrequencyFrame(f))
+	now := monotime.Now()
+	require.NoError(t, tr.ReceivedPacket(3, protocol.ECNCE, now, true))
+	require.Nil(t, tr.GetAckFrame(now, true))
+	require.NoError(t, tr.ReceivedPacket(4, protocol.ECT0, now, true))
+	require.Nil(t, tr.GetAckFrame(now, true))
+	require.NoError(t, tr.ReceivedPacket(5, protocol.ECNCE, now, true))
+	require.NotNil(t, tr.GetAckFrame(now, true))
 }
 
 func TestAppDataReceivedPacketTrackerMissingPackets(t *testing.T) {
@@ -181,6 +196,40 @@ func TestAppDataReceivedPacketTrackerMissingPackets(t *testing.T) {
 	require.Nil(t, tr.GetAckFrame(now, true))
 	require.NoError(t, tr.ReceivedPacket(8, protocol.ECNNon, now, true))
 	require.NotNil(t, tr.GetAckFrame(now, true))
+}
+
+func TestAppDataReceivedPacketTrackerReorderingThreshold(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		threshold protocol.PacketNumber
+		received  []protocol.PacketNumber
+		acks      []protocol.PacketNumber // the packets that trigger an immediate ACK
+	}{
+		{name: "disabled", threshold: 0, received: []protocol.PacketNumber{0, 1, 3, 7, 2}},
+		// Tables 1 and 2 in Section 6.2.1 of draft-ietf-quic-ack-frequency
+		{name: "draft, threshold 3", threshold: 3, received: []protocol.PacketNumber{0, 1, 3, 4, 5, 8, 9, 10}, acks: []protocol.PacketNumber{5, 9, 10}},
+		{name: "draft, threshold 5", threshold: 5, received: []protocol.PacketNumber{0, 1, 3, 5, 6, 7, 8, 9}, acks: []protocol.PacketNumber{7, 9}},
+		// the ACK for packet 5 allows the peer to declare 2 lost, but not 4
+		{name: "late packets", threshold: 3, received: []protocol.PacketNumber{0, 1, 3, 5, 6, 4, 2}, acks: []protocol.PacketNumber{5, 2}},
+		{name: "first packets not received", threshold: 3, received: []protocol.PacketNumber{4, 5, 6, 7, 8}},
+		{name: "first packets reordered", threshold: 3, received: []protocol.PacketNumber{2, 0, 3, 4}, acks: []protocol.PacketNumber{4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := newAppDataReceivedPacketTracker(utils.DefaultLogger)
+			f := &wire.AckFrequencyFrame{AckElicitingThreshold: 100, RequestMaxAckDelay: MaxAckDelay, ReorderingThreshold: tc.threshold}
+			require.NoError(t, tr.HandleAckFrequencyFrame(f))
+
+			var acks []protocol.PacketNumber
+			now := monotime.Now()
+			for _, pn := range tc.received {
+				require.NoError(t, tr.ReceivedPacket(pn, protocol.ECNNon, now, true))
+				if tr.GetAckFrame(now, true) != nil {
+					acks = append(acks, pn)
+				}
+			}
+			require.Equal(t, tc.acks, acks)
+		})
+	}
 }
 
 func TestAppDataReceivedPacketTrackerDelayTime(t *testing.T) {
