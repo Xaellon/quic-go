@@ -1,6 +1,7 @@
 package congestion
 
 import (
+	"slices"
 	"time"
 
 	"github.com/quic-go/quic-go/internal/monotime"
@@ -26,6 +27,9 @@ const (
 	startupLossThreshold                        = 0.02
 	startupPacingLimitThreshold                 = 0.95
 	startupRoundsAtPacingLimit                  = 2
+
+	// The ACK handler can report at most 64 outstanding losses as spurious.
+	maxRecoveryUndoPackets = 64
 )
 
 type bbrMode int
@@ -84,6 +88,8 @@ type bbrSender struct {
 	recoveryState              bbrRecoveryState
 	endRecoveryAt              protocol.PacketNumber
 	recoveryWindow             protocol.ByteCount
+	recoveryLosses             []protocol.PacketNumber
+	recoveryUndoDisabled       bool
 	maxDatagramSize            protocol.ByteCount
 	maxPacingRate              Bandwidth
 	packetsAcked               []protocol.PacketNumber
@@ -146,24 +152,25 @@ func (b *bbrSender) pacingRate() Bandwidth {
 	return min(b.maxPacingRate, rate)
 }
 
-func (b *bbrSender) OnPacketSent(sentTime monotime.Time, packetNumber protocol.PacketNumber, bytesSent protocol.ByteCount, isRetransmittable bool) {
+func (b *bbrSender) OnPacketSent(sentTime monotime.Time, packetNumber protocol.PacketNumber, bytesSent protocol.ByteCount, isAckEliciting bool) {
 	bytesInFlight := b.bytesInFlight()
-	if isRetransmittable {
+	if isAckEliciting {
 		// The packet handler has already added this packet to bytes in flight.
 		bytesInFlight -= bytesSent
-	}
-	rate := b.pacingRate()
-	b.pacer.SentPacket(sentTime, bytesSent, rate)
-	if isRetransmittable && b.mode == bbrModeStartup {
-		if b.startupRoundStart.IsZero() {
-			b.startupRoundStart = sentTime
+		// ACK-only packets bypass pacing and must not create pacing debt.
+		rate := b.pacingRate()
+		b.pacer.SentPacket(sentTime, bytesSent, rate)
+		if b.mode == bbrModeStartup {
+			if b.startupRoundStart.IsZero() {
+				b.startupRoundStart = sentTime
+			}
+			b.startupRoundPacingLimited = b.startupRoundPacingLimited || rate == b.maxPacingRate
 		}
-		b.startupRoundPacingLimited = b.startupRoundPacingLimited || rate == b.maxPacingRate
+		if bytesInFlight == 0 {
+			b.exitingQuiescence = b.sampler.IsAppLimited()
+		}
 	}
-	if isRetransmittable && bytesInFlight == 0 {
-		b.exitingQuiescence = b.sampler.IsAppLimited()
-	}
-	b.sampler.OnPacketSent(sentTime, bytesInFlight, packetNumber, bytesSent, isRetransmittable)
+	b.sampler.OnPacketSent(sentTime, bytesInFlight, packetNumber, bytesSent, isAckEliciting)
 }
 
 func (b *bbrSender) CanSend(bytesInFlight protocol.ByteCount) bool {
@@ -264,7 +271,21 @@ func (b *bbrSender) OnCongestionEvent(packetNumber protocol.PacketNumber) {
 // This BBR implementation disables ECN. A CE mark doesn't identify a lost packet.
 func (b *bbrSender) OnECNCongestionEvent(protocol.PacketNumber, int64, monotime.Time) {}
 
-func (b *bbrSender) OnSpuriousLoss(protocol.PacketNumber) {}
+func (b *bbrSender) OnSpuriousLoss(pn protocol.PacketNumber) {
+	if !b.InRecovery() || b.recoveryUndoDisabled {
+		return
+	}
+	i := slices.Index(b.recoveryLosses, pn)
+	if i < 0 {
+		return
+	}
+	b.recoveryLosses = slices.Delete(b.recoveryLosses, i, i+1)
+	// New losses from this ACK are queued before this callback and applied in OnAcksEnd.
+	if len(b.recoveryLosses) == 0 && len(b.packetsLost) == 0 {
+		b.exitRecovery()
+		b.updateConnectionStats()
+	}
+}
 
 func (b *bbrSender) SetMaxDatagramSize(size protocol.ByteCount) {
 	if size < b.maxDatagramSize {
@@ -472,9 +493,11 @@ func (b *bbrSender) maybeEnterOrExitProbeRtt(now monotime.Time, isRoundStart, mi
 	if b.mode == bbrModeProbeRtt {
 		b.sampler.OnAppLimited()
 		if b.exitProbeRttAt.IsZero() {
-			if b.bytesInFlight() < b.probeRttCongestionWindow()+protocol.MaxPacketBufferSize {
+			if b.bytesInFlight() <= b.probeRttCongestionWindow() {
 				b.exitProbeRttAt = now.Add(probeRttTime)
 				b.probeRttRoundPassed = false
+				// Only an ACK of a packet sent after draining can complete the probe round.
+				b.currentRoundTripEnd = b.sampler.lastSentPacket
 			}
 		} else {
 			if isRoundStart {
@@ -499,6 +522,12 @@ func (b *bbrSender) updateRecoveryState(lastAckedPacket protocol.PacketNumber, h
 	}
 	if hasLosses {
 		b.endRecoveryAt = b.sampler.lastSentPacket
+		// If any loss can no longer be tracked, require normal recovery exit.
+		if len(b.recoveryLosses)+len(b.packetsLost) > maxRecoveryUndoPackets {
+			b.recoveryUndoDisabled = true
+		} else if !b.recoveryUndoDisabled {
+			b.recoveryLosses = append(b.recoveryLosses, b.packetsLost...)
+		}
 	}
 
 	switch b.recoveryState {
@@ -515,9 +544,17 @@ func (b *bbrSender) updateRecoveryState(lastAckedPacket protocol.PacketNumber, h
 		fallthrough
 	case bbrRecoveryStateGrowth:
 		if !hasLosses && lastAckedPacket > b.endRecoveryAt {
-			b.recoveryState = bbrRecoveryStateNotInRecovery
+			b.exitRecovery()
 		}
 	}
+}
+
+func (b *bbrSender) exitRecovery() {
+	b.recoveryState = bbrRecoveryStateNotInRecovery
+	b.endRecoveryAt = protocol.InvalidPacketNumber
+	b.recoveryWindow = 0
+	b.recoveryLosses = b.recoveryLosses[:0]
+	b.recoveryUndoDisabled = false
 }
 
 func (b *bbrSender) calculatePacingRate(now monotime.Time) {

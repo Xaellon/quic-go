@@ -60,6 +60,8 @@ func (m *maxAckHeightTracker) Update(rate Bandwidth, round roundTripCount, now m
 	if m.aggregationEpochBytes <= bbrScaleBytes(expected, m.ackAggregationBandwidthThreshold) {
 		m.aggregationEpochBytes = bytesAcked
 		m.aggregationEpochStartTime = now
+		// Advance the filter even when there is no excess delivery this round.
+		m.maxAckHeightFilter.Update(0, round)
 		return 0
 	}
 	m.aggregationEpochBytes = bbrAddBytes(m.aggregationEpochBytes, bytesAcked)
