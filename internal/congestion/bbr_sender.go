@@ -317,6 +317,11 @@ func (b *bbrSender) GetCongestionWindow() protocol.ByteCount {
 	return b.congestionWindow
 }
 
+// Keep BBR's default ACK cadence by allowing one ack-eliciting packet to go unacknowledged.
+func (b *bbrSender) AckElicitingThreshold() uint64 {
+	return minPacketsPerAck - 1
+}
+
 func (b *bbrSender) bandwidthEstimate() Bandwidth {
 	return b.maxBandwidth.GetBest()
 }

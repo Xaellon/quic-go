@@ -2051,8 +2051,7 @@ func (c *Conn) handleFrame(
 // queuePacket queues a packet received by the pathReceiver source,
 // i.e. on the Transport that source is registered with.
 func (c *Conn) queuePacket(p receivedPacket, source *pathReceiver) {
-	// Discard packets once the amount of queued packets is larger than
-	// the channel size, protocol.MaxConnUnprocessedPackets
+	// Discard packets once maxConnUnprocessedPackets packets are queued.
 	if !c.receivedPackets.Push(p, source) {
 		if c.qlogger != nil {
 			var datagramPayloadChecksum qlog.DatagramPayloadChecksum
@@ -2604,6 +2603,9 @@ func (c *Conn) applyTransportParameters() {
 	c.frameParser.SetAckDelayExponent(params.AckDelayExponent)
 	c.framer.UpdateSendWindow(params.InitialMaxData)
 	c.rttStats.SetMaxAckDelay(params.MaxAckDelay)
+	if enableAckFrequency && params.MinAckDelay != nil {
+		c.sentPacketHandler.EnableAckFrequency()
+	}
 	c.connIDGenerator.SetMaxActiveConnIDs(params.ActiveConnectionIDLimit)
 	if params.StatelessResetToken != nil {
 		c.connIDManager.SetStatelessResetToken(*params.StatelessResetToken)
