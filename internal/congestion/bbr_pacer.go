@@ -66,4 +66,5 @@ func (p *bbrPacer) TimeUntilSend(rate Bandwidth) monotime.Time {
 
 func (p *bbrPacer) SetMaxDatagramSize(size protocol.ByteCount) {
 	p.maxDatagramSize = size
+	p.budgetAtLastUpdate = min(p.budgetAtLastUpdate, p.maxBurstSize(p.rate))
 }

@@ -625,6 +625,10 @@ func (p *packetPacker) maybeGetAppDataPacket(
 		}
 		// the packet only contains an ACK
 		if p.numNonAckElicitingAcks >= protocol.MaxNonAckElicitingAcks {
+			// A PING would make this ACK subject to congestion control and pacing.
+			if h, ok := p.pnManager.(interface{ CanSendAckPing(monotime.Time) bool }); onlyAck && ok && !h.CanSendAckPing(now) {
+				return pl
+			}
 			ping := &wire.PingFrame{}
 			pl.frames = append(pl.frames, ackhandler.Frame{Frame: ping})
 			pl.length += ping.Length(v)

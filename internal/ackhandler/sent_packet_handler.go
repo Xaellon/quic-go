@@ -1081,7 +1081,11 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 			})
 		}
 		// Early retransmit or time loss detection
+		priorInFlight := h.bytesInFlight
 		h.detectLostPackets(now, encLevel)
+		if intf, ok := h.congestion.(congestion.HandleAggregatedAcks); ok {
+			intf.OnAcksEnd(priorInFlight, now)
+		}
 		if h.qlogger != nil {
 			h.qlogMetricsUpdated()
 		}

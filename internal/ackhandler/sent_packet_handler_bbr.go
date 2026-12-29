@@ -61,6 +61,10 @@ func (h *bbrPacketHandler) OnApplicationLimited() {
 	h.controller().OnApplicationLimited(h.bytesInFlight)
 }
 
+func (h *bbrPacketHandler) CanSendAckPing(now monotime.Time) bool {
+	return h.congestion.CanSend(h.bytesInFlight) && h.congestion.HasPacingBudget(now)
+}
+
 func (h *bbrPacketHandler) ReceivedAck(ack *wire.AckFrame, level protocol.EncryptionLevel, now monotime.Time) (bool, error) {
 	acked, err := h.sentPacketHandler.ReceivedAck(ack, level, now)
 	if err == nil {
@@ -70,11 +74,9 @@ func (h *bbrPacketHandler) ReceivedAck(ack *wire.AckFrame, level protocol.Encryp
 }
 
 func (h *bbrPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
-	prior := h.bytesInFlight
 	if err := h.sentPacketHandler.OnLossDetectionTimeout(now); err != nil {
 		return err
 	}
-	h.controller().OnAcksEnd(prior, now)
 	h.controller().RemoveObsoletePackets(h.hist.FirstPacketNumber())
 	return nil
 }
@@ -104,8 +106,11 @@ func (h *bbrPacketHandler) ResetForRetry(now monotime.Time) {
 }
 
 func (h *bbrPacketHandler) SetMaxDatagramSize(size protocol.ByteCount) {
+	if size <= 0 {
+		return
+	}
 	h.sentPacketHandler.SetMaxDatagramSize(size)
-	h.maxDatagramSize = max(h.maxDatagramSize, size)
+	h.maxDatagramSize = size
 }
 
 func (h *bbrPacketHandler) MigratedPath(now monotime.Time, size protocol.ByteCount, enableECN bool) {

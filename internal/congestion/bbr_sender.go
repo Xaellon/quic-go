@@ -49,6 +49,12 @@ const (
 	bbrRecoveryStateGrowth
 )
 
+type startupLoss struct {
+	pn        protocol.PacketNumber
+	size      protocol.ByteCount
+	remaining *int // Shared by all packets declared lost in the same event.
+}
+
 type bbrSender struct {
 	rttStats  *utils.RTTStats
 	connStats *utils.ConnectionStats
@@ -61,6 +67,7 @@ type bbrSender struct {
 	currentRoundTripEnd        protocol.PacketNumber
 	numLossEventsInRound       uint64
 	bytesLostInRound           protocol.ByteCount
+	startupLosses              []startupLoss
 	maxBandwidth               *windowedFilter[Bandwidth]
 	minRtt                     time.Duration
 	minRttTimestamp            monotime.Time
@@ -200,6 +207,10 @@ func (b *bbrSender) OnAcksEnd(priorInFlight protocol.ByteCount, eventTime monoti
 	}
 	b.updateRecoveryState(lastAcked, len(b.packetsLost) > 0, isRoundStart)
 
+	// The sampler removes lost packets below. A round boundary consumes and resets the counters.
+	if !b.isAtFullBandwidth && !isRoundStart && len(b.packetsLost) > 0 {
+		b.trackStartupLosses()
+	}
 	sample := b.sampler.OnAcksEnd(
 		eventTime,
 		b.packetsAcked,
@@ -251,6 +262,7 @@ func (b *bbrSender) OnAcksEnd(priorInFlight protocol.ByteCount, eventTime monoti
 	if isRoundStart {
 		b.numLossEventsInRound = 0
 		b.bytesLostInRound = 0
+		b.startupLosses = nil
 	}
 
 	b.packetsAcked = b.packetsAcked[:0]
@@ -271,7 +283,37 @@ func (b *bbrSender) OnCongestionEvent(packetNumber protocol.PacketNumber) {
 // This BBR implementation disables ECN. A CE mark doesn't identify a lost packet.
 func (b *bbrSender) OnECNCongestionEvent(protocol.PacketNumber, int64, monotime.Time) {}
 
+func (b *bbrSender) trackStartupLosses() {
+	// Only the newest losses can be reported as spurious. Eviction must not
+	// reduce the event's outstanding count, even if only part of it fits.
+	remaining := len(b.packetsLost)
+	recent := b.packetsLost[max(0, remaining-maxRecoveryUndoPackets):]
+	if excess := len(b.startupLosses) + len(recent) - maxRecoveryUndoPackets; excess > 0 {
+		b.startupLosses = slices.Delete(b.startupLosses, 0, excess)
+	}
+	for _, pn := range recent {
+		if p := b.sampler.connectionStateMap.GetEntry(pn); p != nil {
+			b.startupLosses = append(b.startupLosses, startupLoss{pn, p.size, &remaining})
+		}
+	}
+}
+
 func (b *bbrSender) OnSpuriousLoss(pn protocol.PacketNumber) {
+	if !b.isAtFullBandwidth {
+		for i, loss := range b.startupLosses {
+			if loss.pn != pn {
+				continue
+			}
+			b.bytesLostInRound -= loss.size
+			*loss.remaining--
+			if *loss.remaining == 0 {
+				b.numLossEventsInRound--
+			}
+			b.startupLosses = slices.Delete(b.startupLosses, i, i+1)
+			break
+		}
+		return
+	}
 	if !b.InRecovery() || b.recoveryUndoDisabled {
 		return
 	}
@@ -288,13 +330,23 @@ func (b *bbrSender) OnSpuriousLoss(pn protocol.PacketNumber) {
 }
 
 func (b *bbrSender) SetMaxDatagramSize(size protocol.ByteCount) {
-	if size < b.maxDatagramSize {
+	if size <= 0 || size == b.maxDatagramSize {
 		return
+	}
+	// A failed Initial may force a smaller datagram size before the first ACK.
+	if size < b.maxDatagramSize {
+		b.initialCongestionWindow = min(b.initialCongestionWindow, initialCongestionWindow*size)
+		if b.sampler.TotalBytesAcked() == 0 {
+			b.congestionWindow = b.initialCongestionWindow
+		}
 	}
 	b.maxDatagramSize = size
 	b.minCongestionWindow = 4 * size
 	b.maxCongestionWindow = protocol.MaxCongestionWindowPackets * size
-	b.congestionWindow = max(b.congestionWindow, b.minCongestionWindow)
+	b.congestionWindow = min(max(b.congestionWindow, b.minCongestionWindow), b.maxCongestionWindow)
+	if b.recoveryWindow > 0 {
+		b.recoveryWindow = min(max(b.recoveryWindow, b.minCongestionWindow), b.maxCongestionWindow)
+	}
 	b.pacer.SetMaxDatagramSize(size)
 	b.updateConnectionStats()
 }
