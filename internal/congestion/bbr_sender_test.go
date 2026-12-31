@@ -406,8 +406,12 @@ func TestBBRProbeRTTLifecycle(t *testing.T) {
 			return at
 		}
 		first := sendAndAck(now)
-		if b.mode != bbrModeProbeRtt || b.GetCongestionWindow() != 5120 {
+		if b.mode != bbrModeProbeRtt || b.pacingGain != 1 || b.congestionWindowGain != 0.5 {
 			t.Fatal("expired minRTT did not enter ProbeRTT")
+		}
+		// Half the BDP at 10 Mbps and 50 ms.
+		if got := b.GetCongestionWindow(); got != 31_250 {
+			t.Fatalf("ProbeRTT window = %d, want 31250", got)
 		}
 		sendAndAck(first.Add(time.Millisecond))
 		if b.mode != bbrModeProbeRtt || !b.probeRttRoundPassed {
@@ -418,7 +422,7 @@ func TestBBRProbeRTTLifecycle(t *testing.T) {
 		if full {
 			expected = bbrModeProbeBw
 		}
-		if b.mode != expected || b.minRttTimestamp != last || b.roundsAtPacingLimit != 0 {
+		if b.mode != expected || b.minRttTimestamp != last || b.roundsAtPacingLimit != 0 || b.congestionWindowGain != derivedHighCWNDGain {
 			t.Fatal("ProbeRTT did not restore the correct mode")
 		}
 		if full {
@@ -428,5 +432,45 @@ func TestBBRProbeRTTLifecycle(t *testing.T) {
 				t.Fatal("idle restart unnecessarily entered ProbeRTT")
 			}
 		}
+	}
+}
+
+func TestBBRProbeRTTWindow(t *testing.T) {
+	b, inflight := newTestBBR(320_000_000)
+	now := monotime.Now()
+	b.maxBandwidth.Update(320_000_000, 0)
+	b.congestionWindow = b.maxCongestionWindow
+	b.minRtt = 160 * time.Millisecond
+	b.minRttTimestamp = now.Add(-11 * time.Second)
+	*inflight = 4_000_000
+
+	// A queued sample must not raise the cap based on the previous minimum RTT.
+	expired := b.maybeUpdateMinRtt(now, 240*time.Millisecond)
+	b.maybeEnterOrExitProbeRtt(now, true, expired)
+	if got := b.GetCongestionWindow(); got != 3_200_000 || !b.exitProbeRttAt.IsZero() {
+		t.Fatalf("expected to drain to 3200000 bytes before starting the timer, got %d", got)
+	}
+	b.maybeUpdateMinRtt(now.Add(time.Millisecond), 80*time.Millisecond)
+	if got := b.GetCongestionWindow(); got != 1_600_000 {
+		t.Fatalf("smaller RTT did not tighten the probe window: %d", got)
+	}
+	*inflight = 1_600_000
+	b.maybeEnterOrExitProbeRtt(now.Add(2*time.Millisecond), false, false)
+	if b.exitProbeRttAt != now.Add(2*time.Millisecond+probeRttTime) {
+		t.Fatal("timer did not start at the probe window")
+	}
+	b.congestionWindow = 800_000
+	b.recoveryState = bbrRecoveryStateConservation
+	b.recoveryWindow = 400_000
+	if got := b.GetCongestionWindow(); got != 400_000 {
+		t.Fatalf("ProbeRTT exceeded the recovery window: %d", got)
+	}
+	b.exitRecovery()
+	if got := b.GetCongestionWindow(); got != 800_000 {
+		t.Fatalf("ProbeRTT increased the congestion window: %d", got)
+	}
+	b.maybeUpdateMinRtt(now.Add(3*time.Millisecond), 100*time.Microsecond)
+	if got := b.GetCongestionWindow(); got != 4*b.maxDatagramSize {
+		t.Fatalf("small BDP bypassed the four-datagram floor: %d", got)
 	}
 }

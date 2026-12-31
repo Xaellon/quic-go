@@ -21,6 +21,7 @@ const (
 	bandwidthWindowSize                         = gainCycleLength + 2
 	minRttExpiry                                = 10 * time.Second
 	probeRttTime                                = 200 * time.Millisecond
+	probeRttCwndGain                            = 0.5
 	startupGrowthTarget                         = 1.25
 	roundTripsWithoutGrowthBeforeExitingStartup = int64(3)
 	defaultStartupFullLossCount                 = 8
@@ -84,6 +85,7 @@ type bbrSender struct {
 	roundsWithoutBandwidthGain int64
 	bandwidthAtLastRound       Bandwidth
 	exitingQuiescence          bool
+	probeRttCwndCap            protocol.ByteCount
 	exitProbeRttAt             monotime.Time
 	probeRttRoundPassed        bool
 	lastSampleIsAppLimited     bool
@@ -360,13 +362,14 @@ func (b *bbrSender) InRecovery() bool {
 }
 
 func (b *bbrSender) GetCongestionWindow() protocol.ByteCount {
+	cwnd := b.congestionWindow
 	if b.mode == bbrModeProbeRtt {
-		return b.probeRttCongestionWindow()
+		cwnd = min(cwnd, b.probeRttCongestionWindow())
 	}
 	if b.InRecovery() && b.recoveryWindow > 0 {
-		return min(b.congestionWindow, b.recoveryWindow)
+		cwnd = min(cwnd, b.recoveryWindow)
 	}
-	return b.congestionWindow
+	return cwnd
 }
 
 // Keep BBR's default ACK cadence by allowing one ack-eliciting packet to go unacknowledged.
@@ -402,12 +405,22 @@ func (b *bbrSender) getTargetCongestionWindow(gain float64) protocol.ByteCount {
 	return max(congestionWindow, b.minCongestionWindow)
 }
 
+func (b *bbrSender) probeRttTarget() protocol.ByteCount {
+	bdp := bdpFromRttAndBandwidth(b.minRtt, b.bandwidthEstimate())
+	return bbrScaleBytes(bdp, probeRttCwndGain)
+}
+
 func (b *bbrSender) probeRttCongestionWindow() protocol.ByteCount {
-	return b.minCongestionWindow
+	// A lower BDP can tighten the probe window. Always allow at least four datagrams.
+	return max(b.minCongestionWindow, min(b.probeRttCwndCap, b.probeRttTarget()))
 }
 
 func (b *bbrSender) maybeUpdateMinRtt(now monotime.Time, sampleMinRtt time.Duration) bool {
 	minRttExpired := b.minRtt != 0 && now.After(b.minRttTimestamp.Add(minRttExpiry))
+	if minRttExpired && b.mode != bbrModeProbeRtt {
+		// Save half the old BDP before a queued RTT sample can inflate the estimate.
+		b.probeRttCwndCap = b.probeRttTarget()
+	}
 	if minRttExpired || sampleMinRtt < b.minRtt || b.minRtt == 0 {
 		b.minRtt = sampleMinRtt
 		b.minRttTimestamp = now
@@ -544,13 +557,14 @@ func (b *bbrSender) maybeEnterOrExitProbeRtt(now monotime.Time, isRoundStart, mi
 	if minRttExpired && !b.exitingQuiescence && b.mode != bbrModeProbeRtt {
 		b.mode = bbrModeProbeRtt
 		b.pacingGain = 1.0
+		b.congestionWindowGain = probeRttCwndGain
 		b.exitProbeRttAt = monotime.Time(0)
 	}
 
 	if b.mode == bbrModeProbeRtt {
 		b.sampler.OnAppLimited()
 		if b.exitProbeRttAt.IsZero() {
-			if b.bytesInFlight() <= b.probeRttCongestionWindow() {
+			if b.bytesInFlight() <= b.GetCongestionWindow() {
 				b.exitProbeRttAt = now.Add(probeRttTime)
 				b.probeRttRoundPassed = false
 				// Only an ACK of a packet sent after draining can complete the probe round.
